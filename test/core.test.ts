@@ -1,0 +1,81 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { FAT_RETENTION, FX, SurgeryModel } from '../src/core/anatomy';
+import { fitHead } from '../src/core/head';
+import { EYES, HVID_MM, PD_MM } from '../src/core/landmarks';
+import { fitLinear, similarity, solve } from '../src/core/math';
+import { METRICS } from '../src/core/measure';
+import { PARAMS, PROCEDURES, sanitize } from '../src/core/procedures';
+import { reconstruct, type Shot } from '../src/core/reconstruct';
+import { topology as T } from '../src/core/topology';
+
+const rad = Math.PI / 180, buf = readFileSync('data/head.bin'), headBytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+/** The canonical face photographed by an ideal camera; `depth` distorts the detector's z like a single-image estimate would. */
+function photo(yaw = 0, pitch = 0, ppm = 6, depth = 1): Shot {
+  const c = T.canonical, lm = new Float32Array(478 * 3), P: number[][] = Array.from({ length: 468 }, (_, i) => [c[i * 3], c[i * 3 + 1], c[i * 3 + 2]]);
+  const eyes = EYES.map((e) => { const a = P[e.upper[0]], b = P[e.upper[8]]; return a.map((v, k) => (v + b[k]) / 2); }), k = PD_MM / Math.abs(eyes[0][0] - eyes[1][0]);
+  EYES.forEach((e, i) => [[0, 0], [1, 0], [0, 1], [-1, 0], [0, -1]].forEach(([x, y], j) => { P[e.iris + j] = [eyes[i][0] + (x * HVID_MM) / 2 / k, eyes[i][1] + (y * HVID_MM) / 2 / k, eyes[i][2]]; }));
+  const cy = Math.cos(yaw * rad), sy = Math.sin(yaw * rad), cx = Math.cos(pitch * rad), sx = Math.sin(pitch * rad);
+  P.forEach(([x, y, z], i) => { const X = (cy * x + sy * z) * k, Z0 = (-sy * x + cy * z) * k, Y = cx * y * k - sx * Z0, Z = sx * y * k + cx * Z0; lm[i * 3] = 600 + X * ppm; lm[i * 3 + 1] = 700 - Y * ppm; lm[i * 3 + 2] = -Z * ppm * depth; });
+  return { lm, width: 1200, height: 1500 };
+}
+const face = reconstruct([photo()]), head = fitHead(headBytes, face), model = new SurgeryModel(face, head);
+const value = (id: string, p: ArrayLike<number>) => METRICS.find((m) => m.id === id)!.get(p);
+const change = (plan: Record<string, number>, id: string) => { model.apply(plan); return value(id, model.landmarksAfter()) - value(id, face.points); };
+const depthOf = (i: number) => (p: ArrayLike<number>) => p[i * 3 + 2];
+
+describe('math', () => {
+  it('solves linear systems and least squares', () => {
+    expect([...solve(new Float64Array([4, 1, 1, 3]), new Float64Array([1, 2]), 2)].map((v) => +v.toFixed(4))).toEqual([0.0909, 0.6364]);
+    const w = fitLinear([0, 1, 2, 3].map((x): [number[], number, number] => [[1, x], 2 + 3 * x, 1]), 2, 0); expect(w[0]).toBeCloseTo(2, 6); expect(w[1]).toBeCloseTo(3, 6);
+  });
+  it('recovers a similarity transform', () => {
+    const b = T.canonical.map((v, i) => 1.3 * v + [5, -2, 9][i % 3]), s = similarity(T.canonical, b, [1, 33, 263, 152, 10, 200]); expect(s.s).toBeCloseTo(1.3, 3); expect(s.t[2]).toBeCloseTo(9, 2);
+  });
+});
+
+describe('surface', () => {
+  it('keeps the detected landmarks on the refined surface', () => { let e = 0; for (let i = 0; i < 468 * 3; i++) e = Math.max(e, Math.abs(face.position[i] - face.points[i])); expect(e).toBeLessThan(0.01); });
+  it('has finite, unit normals facing out', () => { for (let i = 0; i < T.count; i++) expect(Math.hypot(face.normal[i * 3], face.normal[i * 3 + 1], face.normal[i * 3 + 2])).toBeCloseTo(1, 3); expect(face.normal[4 * 3 + 2]).toBeGreaterThan(0.5); });
+  it('closes the head around the face', () => { T.oval.forEach((v, k) => { for (let c = 0; c < 3; c++) expect(head.position[(head.own + k) * 3 + c]).toBeCloseTo(face.position[v * 3 + c], 4); }); expect(head.position.every(Number.isFinite)).toBe(true); });
+});
+
+describe('reconstruction', () => {
+  it('recovers the metric scale, and obeys a known pupil distance', () => {
+    expect(face.views[0].ppm).toBeCloseTo(6, 1); const f = reconstruct([photo()], 66); expect(f.views[0].ppm).toBeCloseTo((6 * PD_MM) / 66, 1);
+  });
+  it.each([[20, 0], [-35, 5], [35, -8], [0, 12]])('measures head pose yaw %i pitch %i', (y, p) => { const v = reconstruct([photo(y, p)]).views[0], v0 = face.views[0]; expect(v.yaw - v0.yaw).toBeCloseTo(y, 0); expect(Math.abs(v.pitch - v0.pitch - p)).toBeLessThan(2.5); });
+  it('corrects a wrong single-image depth with oblique views', () => {
+    const err = (shots: Shot[]) => { const g = reconstruct(shots).points; let e = 0, n = 0; for (const i of [1, 4, 5, 195, 6, 0, 17, 152, 199, 50, 280, 205, 425]) { e += Math.abs(g[i * 3 + 2] - face.points[i * 3 + 2]); n++; } return e / n; };
+    const one = err([photo(0, 0, 6, 0.85)]), three = err([photo(0, 0, 6, 0.85), photo(35, 0, 5.5, 0.85), photo(-35, 0, 6.4, 0.85)]); expect(three).toBeLessThan(one * 0.75);
+  });
+});
+
+describe('procedures', () => {
+  it('leaves the face untouched without a plan', () => { model.apply({}); expect(model.out.disp.every((v) => v === 0)).toBe(true); expect(model.out.headDisp.every((v) => v === 0)).toBe(true); expect(model.out.fx.every((v) => v === 0)).toBe(true); });
+  it('every slider has a finite, visible effect', () => {
+    for (const q of PROCEDURES) { for (const x of q.params) { model.apply({ [x.id]: x.max }); expect(model.out.disp.every(Number.isFinite), x.id).toBe(true); const used = x.id === 'lidCrease' || x.id === 'lidShape' || model.out.disp.some((v) => Math.abs(v) > 0.3) || model.out.headDisp.some((v) => Math.abs(v) > 0.3) || model.out.fx.some((v) => v > 40); expect(used, x.id).toBe(true); expect(x.usual[0]).toBeGreaterThanOrEqual(x.min); expect(x.usual[1]).toBeLessThanOrEqual(x.max); } }
+  });
+  it('millimetre sliders never move skin further than they say', () => {
+    for (const q of Object.values(PARAMS).filter((x) => x.unit === 'mm' && !x.id.startsWith('lid'))) { model.apply({ [q.id]: q.max }); let m = 0; for (let i = 0; i < T.count; i++) m = Math.max(m, Math.hypot(model.out.disp[i * 3], model.out.disp[i * 3 + 1], model.out.disp[i * 3 + 2])); const h = model.out.headDisp; for (let i = 0; i < h.length; i += 3) m = Math.max(m, Math.hypot(h[i], h[i + 1], h[i + 2])); expect(m, q.id).toBeLessThan(q.max * 1.12); expect(m, q.id).toBeGreaterThan(q.max * 0.2); }
+  });
+  it('stays symmetric', () => { model.apply({ angle: 6, arch: 3, alar: 4, zygoma: 3, smas: 6, lateral: 2 }); for (const [r, l] of [[172, 397], [58, 288], [234, 454], [50, 280], [33, 263], [48, 278]]) { expect(model.out.disp[r * 3]).toBeCloseTo(-model.out.disp[l * 3], 1); expect(model.out.disp[r * 3 + 1]).toBeCloseTo(model.out.disp[l * 3 + 1], 1); } });
+  it('measurements change by what the sliders promise', () => {
+    expect(change({ alar: 4 }, 'alarWidth')).toBeGreaterThan(-4.6); expect(change({ alar: 4 }, 'alarWidth')).toBeLessThan(-3.2);
+    expect(change({ epicanthus: 2 }, 'intercanthal')).toBeCloseTo(-4, 0); expect(change({ lateral: 2 }, 'eyeWidth')).toBeCloseTo(2, 0); expect(change({ ptosis: 1.5 }, 'mrd')).toBeCloseTo(1.5, 0);
+    expect(change({ chinLength: -4 }, 'lower')).toBeCloseTo(-4, 0); expect(change({ angle: 6 }, 'bigonial')).toBeLessThan(-9); expect(change({ angle: 6 }, 'bigonial')).toBeGreaterThan(-12.6);
+    expect(change({ tipRotation: 10 }, 'nasolabial')).toBeGreaterThan(4); expect(change({ dorsum: 4 }, 'nasofrontal')).toBeGreaterThan(2);
+    const tip = (plan: Record<string, number>, i: number) => { model.apply(plan); return depthOf(i)(model.landmarksAfter()) - depthOf(i)(face.points); }; expect(tip({ tipProjection: 3 }, 4)).toBeCloseTo(3, 0); expect(tip({ dorsum: 4 }, 197)).toBeGreaterThan(3); expect(tip({ hump: 3 }, 197)).toBeLessThan(-1.8); expect(tip({ chinAdvance: 5 }, 199)).toBeGreaterThan(4);
+  });
+  it.each([['fatForehead', 12, 1], ['fatTemple', 5, 2], ['fatCheek', 4, 2], ['fatNasolabial', 2, 2], ['fatTear', 1, 2]])('%s adds the retained volume', (id, cc, sides) => {
+    model.apply({ [id]: cc }); let v = 0; const d = model.out.disp, h = model.out.headDisp; for (let i = 0; i < T.count; i++) v += Math.hypot(d[i * 3], d[i * 3 + 1], d[i * 3 + 2]) * face.area[i]; for (let i = 0; i < head.area.length; i++) v += Math.hypot(h[i * 3], h[i * 3 + 1], h[i * 3 + 2]) * head.area[i];
+    expect(v / 1000).toBeCloseTo(cc * sides * FAT_RETENTION, 1);
+  });
+  it('treatment strength grows with sessions and saturates', () => { const at = (n: number) => { model.apply({ pore: n }); let m = 0; for (let i = 0; i < T.count; i++) m = Math.max(m, model.out.fx[i * 8 + FX.texture]); return m; }; expect(at(4)).toBeGreaterThan(at(2)); expect(at(8) - at(6)).toBeLessThan(at(2) - at(1)); });
+  it('sanitises foreign plans', () => { expect(sanitize({ dorsum: 99, hump: -4, nonsense: 3, alar: NaN, pore: 2.4, tipRotation: 3.3 })).toEqual({ dorsum: 7, pore: 2, tipRotation: 3.5 }); });
+});
+
+it('all measurements are plausible on an average face', () => {
+  const range: Record<string, [number, number]> = { bizygoma: [115, 160], bigonial: [85, 135], ratio: [0.6, 0.95], lower: [45, 80], thirds: [0.7, 1.4], eline: [-9, 6], nasolabial: [75, 130], nasofrontal: [115, 165], goode: [0.4, 0.8], alarWidth: [26, 45], mrd: [1, 8], eyeWidth: [22, 36], intercanthal: [24, 42], tilt: [-8, 14] };
+  for (const m of METRICS) { const v = m.get(face.points); expect(v, m.id).toBeGreaterThan(range[m.id][0]); expect(v, m.id).toBeLessThan(range[m.id][1]); }
+});

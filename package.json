@@ -1,0 +1,32 @@
+{
+  "name": "miribom",
+  "version": "1.1.0",
+  "description": "브라우저에서만 동작하는 성형·피부 시술 시뮬레이터",
+  "scripts": {
+    "assets": "node tools/assets.mjs",
+    "dev": "npm run assets && vite",
+    "build": "npm run assets && tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:e2e": "node test/e2e.mjs"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.5.0",
+    "@preact/signals": "^2.12.0",
+    "preact": "^11.3.0",
+    "pretendard": "^1.3.9",
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.6",
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.188.0",
+    "subset-font": "^2.10.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  },
+  "private": true,
+  "type": "module"
+}

@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#ccc}canvas{display:block}</style><canvas id="c"></canvas>
+<script type="module">
+import { Stage } from '/src/render/stage.ts'; import { buildSubject, mount, toCanvas } from '/src/engine.ts'; import { detectImage } from '/src/vision/detector.ts';
+const stage = new Stage(document.getElementById('c'), () => {}); stage.resize(900, 900, 1);
+window.stage = stage;
+window.openShot = async (urls) => { const caps = []; for (const u of urls) { const b = await createImageBitmap(await (await fetch(u)).blob()); const image = toCanvas(b, b.width, b.height, 2048); const found = await detectImage(image); if (!found) throw new Error('no face ' + u); caps.push({ image, found }); }
+  const t0 = performance.now(); const s = await buildSubject(caps); const t1 = performance.now(); mount(stage, s); window.subject = s; return { build: t1 - t0, mount: performance.now() - t1, pose: caps.map(c => [c.found.yaw, c.found.pitch, c.found.roll, c.found.blink, c.found.smile]), ppm: s.face.views.map(v => v.ppm), stats: stage.statistics }; };
+import * as truth from '/tools/lab/truth.ts'; window.truth = truth;
+window.ok = true;
+</script>

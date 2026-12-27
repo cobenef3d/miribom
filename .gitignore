@@ -1,0 +1,6 @@
+node_modules
+dist
+public/wasm
+public/models
+public/pretendard.woff2
+src/data/assets.ts
