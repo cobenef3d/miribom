@@ -4,7 +4,7 @@ import { Stage } from '/src/render/stage.ts'; import { buildSubject, mount, toCa
 const stage = new Stage(document.getElementById('c'), () => {}); stage.resize(900, 900, 1);
 window.stage = stage;
 window.openShot = async (urls) => { const caps = []; for (const u of urls) { const b = await createImageBitmap(await (await fetch(u)).blob()); const image = toCanvas(b, b.width, b.height, 2048); const found = await detectImage(image); if (!found) throw new Error('no face ' + u); caps.push({ image, found }); }
-  const t0 = performance.now(); const s = await buildSubject(caps); const t1 = performance.now(); mount(stage, s); window.subject = s; return { build: t1 - t0, mount: performance.now() - t1, pose: caps.map(c => [c.found.yaw, c.found.pitch, c.found.roll, c.found.blink, c.found.smile]), ppm: s.face.views.map(v => v.ppm), stats: stage.statistics }; };
+  const t0 = performance.now(); const s = buildSubject(caps); const t1 = performance.now(); mount(stage, s); window.subject = s; return { build: t1 - t0, mount: performance.now() - t1, pose: caps.map(c => [c.found.yaw, c.found.pitch, c.found.roll, c.found.blink, c.found.smile]), ppm: s.face.views.map(v => v.ppm), miss: s.face.views.map(v => +v.miss.toFixed(2)) }; };
 import * as truth from '/tools/lab/truth.ts'; window.truth = truth;
 window.ok = true;
 </script>

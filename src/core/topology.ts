@@ -6,11 +6,9 @@ interface CSR { start: Uint32Array; idx: Uint16Array; w: Float32Array }
 
 export interface Topology {
   canonical: Float32Array; // 468 x 3, mm
-  uv: Float32Array;        // dense atlas uv
   tris: Uint16Array;       // dense triangles, eye openings removed
   count: number;           // dense vertex count
   rim: Float32Array;       // 0 on the face border, 1 from the next landmark ring inwards
-  oval: number[];          // dense boundary loop, starts at 10 heading to 338 (matches data/head.bin)
   lids: { upper: number[]; lower: number[] }[]; // dense lid margins, outer -> inner canthus, equal length
   lift(base: ArrayLike<number>, dim: number, iterations?: number): Float32Array;
   spread(values: ArrayLike<number>): Float32Array;
@@ -27,7 +25,7 @@ function build(): Topology {
     if (!lidSets.some((s) => t.every((v) => s.has(v)))) tris.push(...t);
   }
   let n = 468;
-  let chains = [[...OVAL, OVAL[0]], ...EYES.flatMap((e) => [[...e.upper], [...e.lower]])] as number[][];
+  let chains: number[][] = EYES.flatMap((e) => [[...e.upper], [...e.lower]]);
   let rows: Map<number, number>[] = Array.from({ length: n }, (_, i) => new Map([[i, 1]]));
   let linear = rows.map((r) => new Map(r));
   const blend = (src: Map<number, number>[], terms: [number, number][]) => {
@@ -100,8 +98,8 @@ function build(): Topology {
   };
 
   return {
-    canonical, tris: Uint16Array.from(tris), count: n, uv: apply(Lin, raw.uv, 2, n), oval: chains[0].slice(0, -1),
-    lids: [0, 1].map((e) => ({ upper: chains[1 + e * 2], lower: chains[2 + e * 2] })),
+    canonical, tris: Uint16Array.from(tris), count: n,
+    lids: [0, 1].map((e) => ({ upper: chains[e * 2], lower: chains[e * 2 + 1] })),
     rim: apply(Lin, Float32Array.from({ length: 468 }, (_, i) => +!OVAL.includes(i)), 1, n),
     lift, spread: (v) => apply(Lin, v, 1, n),
   };

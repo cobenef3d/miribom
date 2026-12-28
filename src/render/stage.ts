@@ -1,12 +1,9 @@
 import * as THREE from 'three';
-import type { Head } from '../core/head';
-import { headNormals, weld } from '../core/head';
-import type { Outcome, SurgeryModel } from '../core/anatomy';
+import { BELOW, type Outcome, type SurgeryModel } from '../core/anatomy';
 import { smooth } from '../core/math';
 import type { Plan } from '../core/procedures';
-import { PROFILE, type EyeModel, type Face, type View } from '../core/reconstruct';
+import type { EyeModel, Face, View } from '../core/reconstruct';
 import { topology as T } from '../core/topology';
-import { dehair, GUIDE } from './dehair';
 import { globeColour } from './iris';
 import * as S from './shaders';
 import { analyse, drawQuad, shader, skinMaps, type SkinMaps, type Statistics } from './skinmaps';
@@ -17,43 +14,37 @@ export interface Insets { left: number; top: number; right: number; bottom: numb
 /** What the camera should frame: canonical centre and half-height in mm. */
 export interface Frame { at: [number, number, number]; half: number }
 
-const EYE_ROWS = 9, RINGS = [-7, 0, 9, 18, 28, 40, 54], SECTORS = 120, ATLAS = 2048, HAIR = 512;
-const FOV = 5; // nearly parallel: the photo already contains its own perspective, a second one would narrow the jaw
+const EYE_ROWS = 9, GRID = [70, 88] as const, RINGS = [-7, 0, 9, 18, 28, 40, 54], SECTORS = 120;
 
-interface Surface { photo: THREE.Texture; maps: SkinMaps; skin: THREE.Mesh; eyes: { mesh: THREE.Mesh; view: number }[] }
-interface Plate extends Surface { drift?: Drift; plane: THREE.Mesh; scene: THREE.Scene; ring: Ring; size: THREE.Vector2; halo: THREE.ShaderMaterial }
+/**
+ * One photograph with the face lying in it. Unedited it is the photo, pixel for pixel; surgery shifts the face inside the picture as
+ * seen from where it was taken. A turning head is a row of plates, one for every frame.
+ */
+interface Plate { scene: THREE.Scene; photo: THREE.Texture; maps: SkinMaps; stats: Statistics; skin: THREE.ShaderMaterial; eyes: THREE.ShaderMaterial; all: THREE.ShaderMaterial[]; plane: THREE.Mesh; drift: Drift; ring: Ring; size: THREE.Vector2; halo: THREE.ShaderMaterial; version: number }
+interface Ring { mesh: THREE.Mesh; anchor: Int32Array; skin: Float32Array }
+/** Every point follows a fixed blend of its nearest surface points, less so the farther away it is. */
+interface Drift { idx: Uint16Array; w: Float32Array; under: [number, number][] } // `under`: points led by the rows below the jaw; these overlap when seen from the side and have to be evened out
 
-/** The 3D head. `side` wears the oblique photos and fades in as the head turns towards their angle, so every direction shows the photo taken from there. */
-interface Bust { scene: THREE.Scene; front: Surface; side?: Surface; turn: number; atlases: THREE.WebGLRenderTarget[] }
-
-interface Ring { mesh: THREE.Mesh; anchor: Int32Array; skin: Float32Array; drift?: Drift }
-/** Every point follows a fixed blend of its nearest landmarks, less so the farther away it is. */
-interface Drift { idx: Uint16Array; w: Float32Array }
-
-/** Owns the WebGL2 context. All heavy work happens in `load`; `update` + `draw` are cheap enough for slider drags. */
+/** Owns the WebGL2 context. Plates are built when first needed (`prepare` does it ahead of time); `update` + `draw` are cheap enough for slider drags. */
 export class Stage {
   readonly gl: THREE.WebGLRenderer;
-  readonly ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
-  readonly persp = new THREE.PerspectiveCamera(FOV, 1, 300, 9000);
-  private face!: Face; private head!: Head; private model!: SurgeryModel;
-  private plates: Plate[] = []; private bust?: Bust; private tone = new THREE.Vector4(); private toSide = new THREE.Vector2(1, 0);
-  private attr!: { disp: THREE.BufferAttribute; normal1: THREE.BufferAttribute; fx: THREE.InterleavedBuffer; headDisp: THREE.BufferAttribute; headNormal: THREE.BufferAttribute; eyeDisp: THREE.BufferAttribute; lid: THREE.BufferAttribute; lift: THREE.BufferAttribute };
-  private headPos = new Float32Array(0);
-  private studio = shader(S.QUAD_VS, S.STUDIO_FS, { uBack: new THREE.Color(), uAspect: 1 });
+  private readonly cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
+  private face!: Face; private model!: SurgeryModel; private images: HTMLCanvasElement[] = [];
+  private plates: (Plate | undefined)[] = []; private version = 0; private crease = new THREE.Vector2();
+  private attr!: { disp: THREE.BufferAttribute; normal1: THREE.BufferAttribute; fx: THREE.InterleavedBuffer; eyeDisp: THREE.BufferAttribute; lid: THREE.BufferAttribute; lift: THREE.BufferAttribute };
+  private shared: Record<string, THREE.BufferAttribute | THREE.InterleavedBufferAttribute> = {}; private eyeRest!: THREE.BufferAttribute;
+  private readonly index = new THREE.BufferAttribute(T.tris, 1); private readonly eyeIndex = new THREE.BufferAttribute(eyeTriangles(), 1);
   private frameId = 0; private size = { w: 1, h: 1, dpr: 1 };
-  statistics?: Statistics;
 
-  view: number | 'bust' = 0;
+  private shown = 0;           // plate on screen
   lens: Lens = 'real';
   split: number | null = null; // 0..1 of canvas width: left of it shows "before"
   amount = 1; amountGoal = 1;  // 0 = before, 1 = after
   still = false;               // reduced motion: jump instead of easing
   back = new THREE.Color(0.62, 0.67, 0.7);
   insets: Insets = { left: 0, top: 0, right: 0, bottom: 0 };
-  // photo camera
   pan = { x: 0, y: 0, half: 100 }; private panGoal = { x: 0, y: 0, half: 100 };
-  // bust camera
-  orbit = { yaw: 0, pitch: 0, half: 130, x: 0, y: -40, z: -45 }; private orbitGoal = { ...this.orbit };
+  private anchor: [number, number, number] = [0, -36, -45]; // the point of the head that stays put while the head turns
   onFrame?: () => void;
 
   constructor(readonly canvas: HTMLCanvasElement, onRestore: () => void) {
@@ -73,120 +64,64 @@ export class Stage {
   }
 
   // ------------------------------------------------------------------------------------------- loading
-  load(face: Face, head: Head, model: SurgeryModel, images: HTMLCanvasElement[]) {
+  /** `images[k]` belongs to `face.views[k]`; the first one is the frontal photo. */
+  load(face: Face, model: SurgeryModel, images: HTMLCanvasElement[]) {
     this.unload();
-    this.face = face; this.head = head; this.model = model; this.headPos = head.position.slice();
-    const f32 = (a: Float32Array, n: number, dynamic = false) => { const b = new THREE.BufferAttribute(a, n); if (dynamic) b.setUsage(THREE.DynamicDrawUsage); return b; };
-    const eyeCount = 2 * T.lids[0].upper.length * EYE_ROWS;
-    this.attr = {
-      disp: f32(model.out.disp, 3, true), normal1: f32(model.out.normal, 3, true), fx: new THREE.InterleavedBuffer(model.out.fx, 8).setUsage(THREE.DynamicDrawUsage),
-      headDisp: f32(model.out.headDisp, 3, true), headNormal: f32(head.normal.slice(), 3, true), eyeDisp: f32(new Float32Array(eyeCount * 3), 3, true), lid: f32(new Float32Array(eyeCount * 4), 4, true), lift: f32(new Float32Array(eyeCount), 1, true),
-    };
-    const shared: Record<string, THREE.BufferAttribute | THREE.InterleavedBufferAttribute> = {
-      position: f32(face.position, 3), normal: f32(face.normal, 3), aSkin: f32(model.skin, 1), aRim: f32(T.rim, 1), aDisp: this.attr.disp, aNormal1: this.attr.normal1,
-      aFxA: new THREE.InterleavedBufferAttribute(this.attr.fx, 4, 0, true), aFxB: new THREE.InterleavedBufferAttribute(this.attr.fx, 4, 4, true),
-    };
-    const index = new THREE.BufferAttribute(T.tris, 1), eyeIndex = new THREE.BufferAttribute(eyeTriangles(), 1);
-    const skinGeometry = (uv: Float32Array, eyeUv: Float32Array) => { const g = new THREE.BufferGeometry(); for (const k in shared) g.setAttribute(k, shared[k]); g.setAttribute('uv', f32(uv, 2)); g.setAttribute('aEye', f32(eyeUv, 2)); g.setIndex(index); return g; };
-    const eyeRest = f32(eyeGrid(face.position, 3, true), 3);
-    const eyeGeometry = (uv: Float32Array) => { const g = new THREE.BufferGeometry(); g.setAttribute('position', eyeRest); g.setAttribute('uv', f32(eyeGrid(uv, 2), 2)); g.setAttribute('aDisp', this.attr.eyeDisp); g.setAttribute('aLid', this.attr.lid); g.setAttribute('aLift', this.attr.lift); g.setIndex(eyeIndex); return g; };
-
-    const stats = images.map((im, k) => analyse(im, face, k, model.skin)); this.statistics = stats[0];
-    const textures = images.map((im) => { const t = new THREE.CanvasTexture(im); t.flipY = false; t.colorSpace = THREE.NoColorSpace; t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.anisotropy = Math.min(4, this.gl.capabilities.getMaxAnisotropy()); return t; });
-    const globes = images.map((im, k) => face.views[k].eyes.map((e) => globeColour(im, face.views[k], e)));
-    const mat3 = (R: number[]) => new THREE.Matrix3().set(...(R as Parameters<THREE.Matrix3['set']>));
-    const mm = (k: number) => new THREE.Vector2(face.views[k].width / face.views[k].ppm, face.views[k].height / face.views[k].ppm);
-    const make = (photo: THREE.Texture, maps: SkinMaps, k: number, uv: Float32Array, flat: boolean): Surface => {
-      const v = face.views[k], st = stats[k], R = mat3(v.R), eyes = v.eyes.map(eyeUniform), base = { uFlat: flat, uProfile: flat && Math.abs(v.yaw) > PROFILE, uMix: 1, uDir: this.toSide, uTone: this.tone, uR: R, uSize: mm(k), uAmt: 1, uLens: 0, uEye: eyes, uPhoto: photo, uSh: st.sh };
-      const skin = new THREE.Mesh(skinGeometry(uv, v.uv), shader(S.SKIN_VS, S.SKIN_FS, { ...base, uEyeSize: mm(k), uEyeMm: mm(k), uRing: false, uL0: maps.levels[0].texture, uL1: maps.levels[1].texture, uL2: maps.levels[2].texture, uL3: maps.levels[3].texture, uRef: st.ref, uSkinRgb: st.skin, uLeak: st.leak, uSpread: st.spread, uCrease: new THREE.Vector2() }, { depthTest: true, depthWrite: true, side: THREE.DoubleSide, transparent: flat }));
-      skin.frustumCulled = false; return { photo, maps, skin, eyes: flat ? [eyePair(k, true, [0, 1])] : [] };
-    };
-    const eyePair = (k: number, flat: boolean, which: number[]) => {
-      const v = face.views[k], g = eyeGeometry(v.uv), per = eyeIndex.count / 2, mesh = new THREE.Mesh(g, shader(S.EYE_VS, S.EYE_FS, { uFlat: flat, uR: mat3(v.R), uSize: mm(k), uAmt: 1, uLens: 0, uMix: 1, uDir: this.toSide, uEye: v.eyes.map(eyeUniform), uPhoto: textures[k], uIris: globes[k].flatMap((q) => q.iris), uSclera: globes[k].map((q) => q.sclera), uCanthi: new THREE.Vector4(0, 1, 0, 1) }, { depthTest: true, depthWrite: true, side: THREE.DoubleSide, transparent: flat }));
-      if (which.length === 1) g.setDrawRange(which[0] * per, per); mesh.frustumCulled = false; return { mesh, view: k };
-    };
-
-    this.plates = images.map((_, k) => {
-      const v = face.views[k], size = mm(k), maskG = skinGeometry(v.uv, v.uv), rg = ringGeometry(face, k);
-      const s = make(textures[k], skinMaps(this.gl, textures[k], [v.width, v.height], v.ppm, [rg.geometry, maskG], stats[k].ref), k, v.uv, true), scene = new THREE.Scene();
-      const same = Object.fromEntries(Object.entries((s.skin.material as THREE.ShaderMaterial).uniforms).map(([n, u]) => [n, u.value]));
-      const rm = shader(S.SKIN_VS, S.SKIN_FS, { ...same, uRing: true, uCrease: new THREE.Vector2() }, { depthTest: true, depthWrite: true, side: THREE.DoubleSide, transparent: true }); // treatments spill onto forehead and neck
-      // in a side view the face is outlined against the background: the photo itself has to give way, or the old profile would show behind the new one
-      const profile = Math.abs(v.yaw) > PROFILE, pg = new THREE.PlaneGeometry(1, 1, ...(profile ? [70, 88] : [1, 1])), pu = pg.getAttribute('uv') as THREE.BufferAttribute; for (let i = 0; i < pu.count; i++) pu.setY(i, 1 - pu.getY(i)); pg.setAttribute('aDisp', new THREE.BufferAttribute(new Float32Array(pu.count * 3), 3));
-      const plane = new THREE.Mesh(pg, shader(S.PLATE_VS, S.PLATE_FS, { uPhoto: textures[k], uLens: 0, uSize: size, uAmt: 1, uR: mat3(v.R) }, { transparent: true, side: THREE.DoubleSide })), ring: Ring = { mesh: new THREE.Mesh(rg.geometry, rm), anchor: rg.anchor, skin: rg.skin, drift: profile ? driftOf(face, v, rg.geometry.getAttribute('uv').array as Float32Array) : undefined };
-      // the blended plate shares three's transparent queue with the face, so renderOrder decides
-      [plane, ring.mesh, s.skin, ...s.eyes.map((e) => e.mesh)].forEach((m, i) => { m.renderOrder = i; m.frustumCulled = false; scene.add(m); });
-      return { ...s, scene, ring, plane, drift: profile ? driftOf(face, v, pu.array as Float32Array) : undefined, size, halo: shader(S.QUAD_VS, S.HALO_FS, { uPhoto: textures[k], uBack: this.back, uMap: new THREE.Vector4(1, 1, 0, 0), uLens: 0 }) };
-    });
-    this.buildBust(textures, stats, shared, index, make, eyePair);
-    this.update({}); // keeps the framing: a restored context must not move the picture
+    this.face = face; this.model = model; this.images = images; this.plates = images.map(() => undefined); if (this.shown >= images.length) this.shown = 0;
+    const eyeCount = 2 * T.lids[0].upper.length * EYE_ROWS, live = (n: number, k: number, a: Float32Array = new Float32Array(n * k)) => new THREE.BufferAttribute(a, k).setUsage(THREE.DynamicDrawUsage), fixed = (a: Float32Array, n: number) => new THREE.BufferAttribute(a, n);
+    this.attr = { disp: live(0, 3, model.out.disp), normal1: live(0, 3, model.out.normal), fx: new THREE.InterleavedBuffer(model.out.fx, 8).setUsage(THREE.DynamicDrawUsage), eyeDisp: live(eyeCount, 3), lid: live(eyeCount, 4), lift: live(eyeCount, 1) };
+    this.shared = { position: fixed(face.position, 3), normal: fixed(face.normal, 3), aSkin: fixed(model.skin, 1), aRim: fixed(T.rim, 1), aDisp: this.attr.disp, aNormal1: this.attr.normal1, aFxA: new THREE.InterleavedBufferAttribute(this.attr.fx, 4, 0, true), aFxB: new THREE.InterleavedBufferAttribute(this.attr.fx, 4, 4, true) };
+    this.eyeRest = fixed(eyeGrid(face.position, 3, true), 3);
+    this.plate(0); this.update({}); // keeps the framing: a restored context must not move the picture
   }
 
-  private buildBust(textures: THREE.Texture[], stats: Statistics[], shared: Record<string, THREE.BufferAttribute | THREE.InterleavedBufferAttribute>, index: THREE.BufferAttribute, make: (p: THREE.Texture, m: SkinMaps, k: number, uv: Float32Array, flat: boolean) => Surface, eyePair: (k: number, flat: boolean, which: number[]) => Surface['eyes'][number]) {
-    const { face, head } = this, n = face.views.length, res = Math.min(ATLAS, this.gl.capabilities.maxTextureSize), v = face.views;
-    const g = new THREE.BufferGeometry(); g.setAttribute('position', shared.position); g.setAttribute('normal', shared.normal); g.setAttribute('uv', new THREE.BufferAttribute(T.uv, 2));
-    ['uvA', 'uvB', 'uvC'].forEach((k, i) => g.setAttribute(k, new THREE.BufferAttribute(v[Math.min(i, n - 1)].uv, 2)));
-    g.setAttribute('aSkin', shared.aSkin); g.setIndex([...index.array, ...T.lids.flatMap((l) => l.upper.slice(1).flatMap((_, i) => [l.upper[i], l.lower[i], l.upper[i + 1], l.lower[i], l.lower[i + 1], l.upper[i + 1]]))]);
-    const m3 = (k: number) => new THREE.Matrix3().set(...(v[Math.min(k, n - 1)].R as unknown as Parameters<THREE.Matrix3['set']>)), gain = (k: number) => stats[0].skin.clone().divide(stats[Math.min(k, n - 1)].skin);
-    const fuse = shader(S.FUSE_VS, S.FUSE_FS, { uA: textures[0], uB: textures[Math.min(1, n - 1)], uC: textures[Math.min(2, n - 1)], uRA: m3(0), uRB: m3(1), uRC: m3(2), uGainB: gain(1), uGainC: gain(2), uCount: Math.min(n, 3), uSh: stats[0].sh, uSkin: stats[0].skin, uTurn: false }, { side: THREE.DoubleSide });
-    const target = (n: number, mips: boolean) => new THREE.WebGLRenderTarget(n, n, { depthBuffer: false, generateMipmaps: mips, minFilter: mips ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter, magFilter: THREE.LinearFilter, anisotropy: mips ? 4 : 1 }), raw = target(res, true), small = target(HAIR, false), s = new THREE.Scene(), mesh = new THREE.Mesh(g, fuse); mesh.frustumCulled = false; s.add(mesh);
-    const sk = stats[0].skin, enc = (x: number) => (x <= 0.0031308 ? x * 12.92 : 1.055 * x ** (1 / 2.4) - 0.055), mm = 1 / atlasScale(face, 1);
-    const maskG = new THREE.BufferGeometry(); maskG.setAttribute('position', shared.position); maskG.setAttribute('aSkin', shared.aSkin); maskG.setAttribute('uv', new THREE.BufferAttribute(T.uv, 2)); maskG.setIndex(index);
-    const wear = (turn: boolean) => {
-    mesh.material = fuse; fuse.uniforms.uTurn.value = turn; this.gl.setRenderTarget(raw); this.gl.setClearColor(new THREE.Color(enc(sk.x), enc(sk.y), enc(sk.z)), 1); this.gl.clear(); this.gl.render(s, this.ortho); this.gl.setClearColor(0x000000, 0);
-    // hair removal works on a small copy; only its result is laid over the full-resolution texture
-    const read = (draw: () => void) => { const d = new Uint8Array(HAIR * HAIR * 4); this.gl.setRenderTarget(small); this.gl.clear(); draw(); this.gl.readRenderTargetPixels(small, 0, 0, HAIR, HAIR, d); return d; };
-    const copy = shader(S.QUAD_VS, S.COPY_FS, { uTex: raw.texture }), look = shader(S.GUIDE_VS, S.GUIDE_FS, { uSh: stats[0].sh, uR: m3(0), uMap: new THREE.Vector3(GUIDE.y0, GUIDE.yh, GUIDE.xh) }, { side: THREE.DoubleSide });
-    const colour = read(() => drawQuad(this.gl, copy, small)), guide = read(() => { mesh.material = look; this.gl.render(s, this.ortho); });
-    const clean = dehair({ size: HAIR, colour, guide, skin: sk.toArray(), ref: stats[0].ref.toArray(), mm: HAIR / mm, turned: turn, alone: n < 2, lids: T.lids.flatMap((l) => [...l.upper, ...l.lower].map((q): [number, number] => [T.uv[q * 2] * HAIR, T.uv[q * 2 + 1] * HAIR])) }), [fill, tone] = [clean.fill, clean.gain].map((d) => { const t = new THREE.DataTexture(d, HAIR, HAIR); t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true; return t; });
-    const bald = shader(S.QUAD_VS, S.BALD_FS, { uTex: raw.texture, uFill: fill, uGain: tone, uMm: mm });
-    if (turn) this.tone.set(clean.tone[0], clean.tone[1], clean.tone[2], 0);
-    const atlas = target(res, true); drawQuad(this.gl, bald, atlas); this.gl.setRenderTarget(null); [copy, look, bald, fill, tone].forEach((x) => x.dispose());
-    return { atlas, surface: make(atlas.texture, skinMaps(this.gl, atlas.texture, [res, res], 1 / mm * res, [maskG], stats[0].ref), 0, T.uv, false) };
-    };
-    const a = wear(false), b = n > 1 ? wear(true) : undefined; [fuse, g, raw, small].forEach((x) => x.dispose());
+  /** Builds the missing plate closest to the one on screen. False when there is nothing left to do. */
+  prepare(): boolean {
+    const yaw = (k: number) => this.face.views[k].yaw, next = this.plates.flatMap((p, k) => (p ? [] : [k])).sort((a, b) => Math.abs(yaw(a) - yaw(this.shown)) - Math.abs(yaw(b) - yaw(this.shown)))[0];
+    if (next === undefined) return false; this.plate(next); return true;
+  }
 
-    // each eye comes from the photo that sees it: the front one, or the one turned towards it
-    a.surface.eyes.push(eyePair(0, false, [0, 1])); if (b) for (const e of [0, 1]) b.surface.eyes.push(eyePair(Math.max(0, v.findIndex((q, k) => k > 0 && k < 3 && q.yaw * (e ? -1 : 1) > 0)), false, [e]));
-    const scene = new THREE.Scene(), hg = new THREE.BufferGeometry();
-    hg.setAttribute('position', new THREE.BufferAttribute(head.position, 3)); hg.setAttribute('normal', new THREE.BufferAttribute(head.normal, 3)); hg.setAttribute('aFar', new THREE.BufferAttribute(head.far, 1)); hg.setAttribute('aDisp', this.attr.headDisp); hg.setAttribute('aNormal1', this.attr.headNormal); hg.setIndex(new THREE.BufferAttribute(head.tris, 1));
-    const hm = new THREE.Mesh(hg, shader(S.HEAD_VS, S.HEAD_FS, { uR: m3(0), uAmt: 1, uSh: stats[0].sh, uSkinRgb: stats[0].skin, uTone: this.tone, uLens: 0 }, { depthTest: true, depthWrite: true, side: THREE.DoubleSide }));
-    hm.frustumCulled = false; scene.add(hm, a.surface.skin, ...a.surface.eyes.map((e) => e.mesh));
-    if (b) [b.surface.skin, ...b.surface.eyes.map((e) => e.mesh)].forEach((m, i) => { (m.material as THREE.Material).transparent = true; m.renderOrder = 1 + i; scene.add(m); });
-    const turned = v.slice(1, 3).map((q) => Math.abs(q.yaw)), turn = turned.reduce((x, y) => x + y, 0) / (turned.length || 1); this.toSide.set(Math.sin((turn * Math.PI) / 180), Math.cos((turn * Math.PI) / 180));
-    this.bust = { scene, front: a.surface, side: b?.surface, turn, atlases: [a.atlas, ...(b ? [b.atlas] : [])] };
+  private plate(k: number): Plate {
+    const made = this.plates[k]; if (made) return made;
+    const { face, shared } = this, v = face.views[k], image = this.images[k], size = new THREE.Vector2(v.width / v.ppm, v.height / v.ppm);
+    let stats: Statistics; try { stats = analyse(image, face, k, this.model.skin); } catch (e) { if (!k) throw e; stats = this.plate(0).stats; } // too little bare skin in this one
+    const photo = new THREE.CanvasTexture(image); photo.flipY = false; photo.colorSpace = THREE.NoColorSpace; photo.generateMipmaps = true; photo.minFilter = THREE.LinearMipmapLinearFilter; photo.anisotropy = Math.min(4, this.gl.capabilities.getMaxAnisotropy());
+    const g = new THREE.BufferGeometry(); for (const n in shared) g.setAttribute(n, shared[n]); const eyeUv = eyeGrid(v.uv, 2); g.setAttribute('uv', new THREE.BufferAttribute(v.uv, 2)); g.setAttribute('aInner', new THREE.BufferAttribute(innerOf(v, eyeUv), 1)); g.setIndex(this.index);
+    const rg = ringGeometry(face, k), maps = skinMaps(this.gl, photo, [v.width, v.height], v.ppm, [rg.geometry, g], stats.ref), [l0, l1, l2, l3] = maps.levels.map((l) => l.texture);
+    const base = { uPhoto: photo, uR: new THREE.Matrix3().set(...(v.R as Parameters<THREE.Matrix3['set']>)), uSize: size, uAmt: 1, uLens: 0 }, over = { depthTest: true, depthWrite: true, side: THREE.DoubleSide, transparent: true }, eye = v.eyes.map(eyeUniform);
+    const skinOf = (ring: boolean) => shader(S.SKIN_VS, S.SKIN_FS, { ...base, uSh: stats.sh, uEye: eye, uRing: ring, uL0: l0, uL1: l1, uL2: l2, uL3: l3, uRef: stats.ref, uLeak: stats.leak, uSpread: stats.spread, uCrease: new THREE.Vector2() }, over);
+    const globes = v.eyes.map((e) => globeColour(image, v, e)), eg = new THREE.BufferGeometry(); eg.setAttribute('position', this.eyeRest); eg.setAttribute('uv', new THREE.BufferAttribute(eyeUv, 2)); eg.setAttribute('aDisp', this.attr.eyeDisp); eg.setAttribute('aLid', this.attr.lid); eg.setAttribute('aLift', this.attr.lift); eg.setIndex(this.eyeIndex);
+    const eyes = shader(S.EYE_VS, S.EYE_FS, { ...base, uEye: eye, uIris: globes.flatMap((q) => q.iris), uSclera: globes.map((q) => q.sclera), uCanthi: new THREE.Vector4(0, 1, 0, 1) }, over), skin = skinOf(false);
+    // the face is outlined against the background: the photo itself has to give way, or the old outline would show behind the new one
+    const pg = new THREE.PlaneGeometry(1, 1, ...GRID), pu = pg.getAttribute('uv') as THREE.BufferAttribute; for (let i = 0; i < pu.count; i++) pu.setY(i, 1 - pu.getY(i)); pg.setAttribute('aDisp', new THREE.BufferAttribute(new Float32Array(pu.count * 3), 3));
+    const plane = new THREE.Mesh(pg, shader(S.PLATE_VS, S.PLATE_FS, base, { transparent: true, side: THREE.DoubleSide })), ring: Ring = { mesh: new THREE.Mesh(rg.geometry, skinOf(true)), anchor: rg.anchor, skin: rg.skin }; // treatments spill onto forehead and neck
+    const scene = new THREE.Scene(), meshes = [plane, ring.mesh, new THREE.Mesh(g, skin), new THREE.Mesh(eg, eyes)]; meshes.forEach((m, i) => { m.renderOrder = i; m.frustumCulled = false; scene.add(m); }); // all share three's transparent queue, so renderOrder decides
+    return (this.plates[k] = { scene, photo, maps, stats, skin, eyes, all: meshes.map((m) => m.material as THREE.ShaderMaterial), plane, ring, size, version: -1, drift: driftOf(face, v, pu.array as Float32Array), halo: shader(S.QUAD_VS, S.HALO_FS, { uPhoto: photo, uBack: this.back, uMap: new THREE.Vector4(1, 1, 0, 0), uLens: 0 }) });
   }
 
   unload() {
-    const kill = (s: THREE.Scene) => s.traverse((o) => { if (o instanceof THREE.Mesh) { o.geometry.dispose(); (o.material as THREE.Material).dispose(); } });
-    for (const p of this.plates) { kill(p.scene); p.maps.dispose(); p.photo.dispose(); p.halo.dispose(); }
-    if (this.bust) { kill(this.bust.scene); this.bust.front.maps.dispose(); this.bust.side?.maps.dispose(); this.bust.atlases.forEach((a) => a.dispose()); }
-    this.plates = []; this.bust = undefined;
+    for (const p of this.plates) if (p) { p.scene.traverse((o) => { if (o instanceof THREE.Mesh) o.geometry.dispose(); }); p.all.forEach((m) => m.dispose()); p.maps.dispose(); p.photo.dispose(); p.halo.dispose(); }
+    this.plates = []; this.images = [];
   }
 
   // ------------------------------------------------------------------------------------------- plan
   /** Pushes a plan to the GPU. O(vertices); no textures are touched. */
   update(plan: Plan) {
     if (!this.plates.length) return;
-    const { model, attr, head, face } = this, out: Outcome = model.apply(plan);
-    const eye = eyeGrid(out.disp, 3); (attr.eyeDisp.array as Float32Array).set(eye);
+    const { attr } = this, out = this.model.apply(plan); (attr.eyeDisp.array as Float32Array).set(eyeGrid(out.disp, 3));
     this.fillLids(out.disp, attr.lid.array as Float32Array, attr.lift.array as Float32Array);
-    for (let i = 0; i < out.headDisp.length; i++) this.headPos[i] = head.position[i] + out.headDisp[i];
-    T.oval.forEach((v, k) => { for (let c = 0; c < 3; c++) out.headDisp[(head.own + k) * 3 + c] = out.disp[v * 3 + c]; });
-    const moved = face.position.slice(); for (let i = 0; i < moved.length; i++) moved[i] += out.disp[i];
-    weld(this.headPos, head.own, moved); headNormals(this.headPos, head, out.normal, attr.headNormal.array as Float32Array);
-    for (const a of [attr.disp, attr.normal1, attr.fx, attr.headDisp, attr.headNormal, attr.eyeDisp, attr.lid, attr.lift]) a.needsUpdate = true;
+    for (const a of Object.values(attr)) a.needsUpdate = true;
+    this.crease.set(plan.lidCrease ?? 0, plan.lidShape ?? 0); this.version++; this.invalidate();
+  }
 
-    for (const p of this.plates) { updateRing(p.ring, out); if (p.drift) { const a = p.plane.geometry.getAttribute('aDisp') as THREE.BufferAttribute; follow(p.drift, out.disp, a.array as Float32Array); a.needsUpdate = true; } }
-    const crease = new THREE.Vector2(plan.lidCrease ?? 0, plan.lidShape ?? 0);
-    for (const f of [...this.plates, this.bust!.front, ...(this.bust!.side ? [this.bust!.side] : [])]) {
-      (f.skin.material as THREE.ShaderMaterial).uniforms.uCrease.value.copy(crease);
-      for (const { mesh, view } of f.eyes) {
-        const v = face.views[view], R = v.R, t = v.eyes.map((e, i) => { const l = T.lids[i], shift = (id: number) => { const [x, y, z] = [out.disp[id * 3], out.disp[id * 3 + 1], out.disp[id * 3 + 2]]; return ((R[0] * x + R[1] * y + R[2] * z) * e.ex[0] + (R[3] * x + R[4] * y + R[5] * z) * e.ex[1]) / e.len; }; return [shift(l.upper[l.upper.length - 1]), 1 + shift(l.upper[0])]; });
-        (mesh.material as THREE.ShaderMaterial).uniforms.uCanthi.value.set(t[0][0], t[0][1], t[1][0], t[1][1]);
-      }
-    }
-    this.invalidate();
+  /** The part of an update that differs from photo to photo; done for a plate when it is about to be seen. */
+  private refresh(k: number): Plate {
+    const p = this.plate(k); if (p.version === this.version) return p; p.version = this.version;
+    const { out } = this.model, v = this.face.views[k], R = v.R;
+    const a = p.plane.geometry.getAttribute('aDisp') as THREE.BufferAttribute; follow(p.drift, out.around, a.array as Float32Array); a.needsUpdate = true; updateRing(p.ring, out, a.array as Float32Array);
+    p.skin.uniforms.uCrease.value.copy(this.crease);
+    const t = v.eyes.flatMap((e, i) => { const l = T.lids[i], shift = (id: number) => { const [x, y, z] = [out.disp[id * 3], out.disp[id * 3 + 1], out.disp[id * 3 + 2]]; return ((R[0] * x + R[1] * y + R[2] * z) * e.ex[0] + (R[3] * x + R[4] * y + R[5] * z) * e.ex[1]) / e.len; }; return [shift(l.upper[l.upper.length - 1]), 1 + shift(l.upper[0])]; });
+    p.eyes.uniforms.uCanthi.value.fromArray(t); return p;
   }
 
   private fillLids(disp: Float32Array, lid: Float32Array, lift: Float32Array) {
@@ -198,58 +133,46 @@ export class Stage {
     } });
   }
 
-  // ------------------------------------------------------------------------------------------- cameras
-  /** Moves the camera of the active view to frame an anatomical region. */
+  // ------------------------------------------------------------------------------------------- camera
+  get view() { return this.shown; }
+  /** Shows another photo. The anchor keeps its place on screen, so the head appears to turn on the spot. */
+  set view(k: number) {
+    if (k === this.shown || !this.face?.views[k]) return;
+    const a = this.onPhoto(this.anchor), b = this.onPhoto(this.anchor, this.face.views[k]); for (const p of [this.pan, this.panGoal]) { p.x += b[0] - a[0]; p.y += b[1] - a[1]; }
+    this.shown = k; this.invalidate();
+  }
+  /** Frames an anatomical region. */
   frame(f: Frame, instant = false) {
-    const usableH = this.size.h - this.insets.top - this.insets.bottom, usableW = this.size.w - this.insets.left - this.insets.right, half = f.half * Math.max(1, (0.8 * usableH) / Math.max(usableW, 1));
-    if (this.view === 'bust') Object.assign(this.orbitGoal, { x: f.at[0], y: f.at[1], z: f.at[2], half });
-    else { const v = this.face.views[this.view], c = this.onPhoto(f.at, v); Object.assign(this.panGoal, { x: c[0], y: c[1], half }); }
-    if (instant) this.settle();
+    const usableH = this.size.h - this.insets.top - this.insets.bottom, usableW = this.size.w - this.insets.left - this.insets.right; this.anchor = f.at;
+    const [x, y] = this.onPhoto(f.at); Object.assign(this.panGoal, { x, y, half: f.half * Math.max(1, (0.8 * usableH) / Math.max(usableW, 1)) });
+    if (instant) Object.assign(this.pan, this.panGoal);
     this.invalidate();
   }
-  fitView(instant = false) { this.frame({ at: [0, -36, this.view === 'bust' ? -50 : 0], half: this.view === 'bust' ? 150 : 118 }, instant); }
-  turn(yaw: number, pitch = 0) { this.orbitGoal.yaw = yaw; this.orbitGoal.pitch = pitch; this.invalidate(); }
-  drag(dx: number, dy: number) {
-    const mm = this.mmPerPx();
-    if (this.view === 'bust') { this.orbitGoal.yaw = this.orbit.yaw = clampN(this.orbit.yaw - dx * 0.35, -100, 100); this.orbitGoal.pitch = this.orbit.pitch = clampN(this.orbit.pitch + dy * 0.3, -35, 35); }
-    else { this.panGoal.x = this.pan.x -= dx * mm; this.panGoal.y = this.pan.y += dy * mm; }
-    this.invalidate();
-  }
+  fitView(instant = false) { this.frame({ at: [0, -36, -45], half: 118 }, instant); }
+  drag(dx: number, dy: number) { const mm = this.mmPerPx(); this.panGoal.x = this.pan.x -= dx * mm; this.panGoal.y = this.pan.y += dy * mm; this.invalidate(); }
   /** Zoom around a CSS-pixel position. */
   zoom(factor: number, x: number, y: number) {
-    if (this.view === 'bust') { this.orbitGoal.half = this.orbit.half = clampN(this.orbit.half * factor, 28, 230); }
-    else {
-      const c = this.center(), before = this.mmPerPx(); this.pan.half = clampN(this.pan.half * factor, 10, 260); const d = before - this.mmPerPx();
-      this.pan.x += (x - c.x) * d; this.pan.y -= (y - c.y) * d; Object.assign(this.panGoal, this.pan);
-    }
-    this.invalidate();
+    const c = this.center(), before = this.mmPerPx(); this.pan.half = clampN(this.pan.half * factor, 10, 260); const d = before - this.mmPerPx();
+    this.pan.x += (x - c.x) * d; this.pan.y -= (y - c.y) * d; Object.assign(this.panGoal, this.pan); this.invalidate();
   }
-  private onPhoto(p: ArrayLike<number>, v = this.face.views[0]): [number, number] { // canonical point -> photo plane, via the nasal root
-    const o = v.uv, R = v.R, q = [p[0], p[1], p[2]], root = [(o[168 * 2] * v.width) / v.ppm, (-o[168 * 2 + 1] * v.height) / v.ppm];
-    return [root[0] + R[0] * q[0] + R[1] * q[1] + R[2] * q[2], root[1] + R[3] * q[0] + R[4] * q[1] + R[5] * q[2]];
+  /** Canonical point → photo plane, via the nasal root. */
+  private onPhoto(p: ArrayLike<number>, v = this.face.views[this.shown]): [number, number] {
+    const R = v.R, x = (v.uv[168 * 2] * v.width) / v.ppm, y = (-v.uv[168 * 2 + 1] * v.height) / v.ppm;
+    return [x + R[0] * p[0] + R[1] * p[1] + R[2] * p[2], y + R[3] * p[0] + R[4] * p[1] + R[5] * p[2]];
   }
   private center() { const i = this.insets, { w, h } = this.size; return { x: (i.left + w - i.right) / 2, y: (i.top + h - i.bottom) / 2 }; }
-  private mmPerPx() { const u = Math.max(80, this.size.h - this.insets.top - this.insets.bottom); return (2 * (this.view === 'bust' ? this.orbit.half : this.pan.half)) / u; }
-  private settle() { Object.assign(this.pan, this.panGoal); Object.assign(this.orbit, this.orbitGoal); }
+  private mmPerPx() { return (2 * this.pan.half) / Math.max(80, this.size.h - this.insets.top - this.insets.bottom); }
   private eased = 0;
   private ease() {
-    if (this.still) { this.settle(); this.amount = this.amountGoal; return false; }
+    if (this.still) { Object.assign(this.pan, this.panGoal); this.amount = this.amountGoal; return false; }
     const t = performance.now(), dt = Math.min(0.1, (t - this.eased) / 1000), k1 = 1 - Math.exp(-10.5 * dt), k2 = 1 - Math.exp(-21 * dt); let moving = false; this.eased = t; // same pace at any frame rate
-    for (const [a, b] of [[this.pan, this.panGoal], [this.orbit, this.orbitGoal]] as [Record<string, number>, Record<string, number>][])
-      for (const k in a) { const d = b[k] - a[k]; if (Math.abs(d) > 0.02) { a[k] += d * k1; moving = true; } else a[k] = b[k]; }
+    for (const k of ['x', 'y', 'half'] as const) { const d = this.panGoal[k] - this.pan[k]; if (Math.abs(d) > 0.02) { this.pan[k] += d * k1; moving = true; } else this.pan[k] = this.panGoal[k]; }
     const d = this.amountGoal - this.amount; if (Math.abs(d) > 0.01) { this.amount += d * k2; moving = true; } else this.amount = this.amountGoal;
     return moving;
   }
-
-  private setCameras(w: number, h: number) {
-    const c = this.center(), mm = this.mmPerPx();
-    if (this.view === 'bust') {
-      const o = this.orbit, dist = ((h * mm) / 2) / Math.tan((FOV * Math.PI) / 360), y = (o.yaw * Math.PI) / 180, p = (o.pitch * Math.PI) / 180, cam = this.persp;
-      cam.aspect = w / h; cam.setViewOffset(w, h, w / 2 - c.x, h / 2 - c.y, w, h);
-      cam.position.set(o.x + dist * Math.sin(y) * Math.cos(p), o.y + dist * Math.sin(p), o.z + dist * Math.cos(y) * Math.cos(p)); cam.lookAt(o.x, o.y, o.z); cam.updateProjectionMatrix(); cam.updateMatrixWorld();
-    } else {
-      const cam = this.ortho; cam.left = this.pan.x - c.x * mm; cam.right = cam.left + w * mm; cam.top = this.pan.y + c.y * mm; cam.bottom = cam.top - h * mm; cam.position.z = 900; cam.updateProjectionMatrix(); cam.updateMatrixWorld();
-    }
+  private setCamera(w: number, h: number) {
+    const c = this.center(), mm = this.mmPerPx(), cam = this.cam;
+    cam.left = this.pan.x - c.x * mm; cam.right = cam.left + w * mm; cam.top = this.pan.y + c.y * mm; cam.bottom = cam.top - h * mm; cam.position.z = 900; cam.updateProjectionMatrix(); cam.updateMatrixWorld();
   }
 
   // ------------------------------------------------------------------------------------------- drawing
@@ -257,64 +180,50 @@ export class Stage {
 
   draw(split = this.split, amount = this.amount) {
     if (!this.plates.length) return;
-    const { w, h } = this.size, gl = this.gl; this.setCameras(w, h); gl.setRenderTarget(null);
+    const { w, h } = this.size, gl = this.gl; this.setCamera(w, h); gl.setRenderTarget(null);
     if (split === null) { gl.setScissorTest(false); this.pass(amount); return; }
     const x = Math.round(w * split); gl.setScissorTest(true);
     gl.setScissor(0, 0, x, h); this.pass(0); gl.setScissor(x, 0, w - x, h); this.pass(amount); gl.setScissorTest(false);
   }
 
   private pass(amount: number, target: THREE.WebGLRenderTarget | null = null) {
-    const gl = this.gl, { w, h } = this.size, lens = LENS[this.lens], bust = this.view === 'bust', scene = bust ? this.bust!.scene : this.plates[this.view as number].scene;
-    gl.clear();
-    if (bust) {
-      const b = this.bust!, mix = b.side ? smooth(0.12 * b.turn, 0.88 * b.turn, Math.abs(this.orbit.yaw)) : 0, wear = (f: Surface, v: number) => [f.skin, ...f.eyes.map((e) => e.mesh)].forEach((m) => { m.visible = v > 0; (m.material as THREE.ShaderMaterial).uniforms.uMix.value = v; });
-      this.tone.w = mix; wear(b.front, 1); if (b.side) wear(b.side, mix);
-      this.studio.uniforms.uBack.value.copy(this.back); this.studio.uniforms.uAspect.value = w / h; drawQuad(gl, this.studio, target);
-    }
-    else {
-      const p = this.plates[this.view as number], cam = this.ortho, u = p.halo.uniforms; u.uLens.value = lens;
-      // the halo keeps the photo's colours around the frame, so glass panels have something real to refract
-      u.uMap.value.set((cam.right - cam.left) / p.size.x, -(cam.top - cam.bottom) / p.size.y, cam.left / p.size.x, -cam.bottom / p.size.y); drawQuad(gl, p.halo, target);
-    }
-    scene.traverse((o) => { if (o instanceof THREE.Mesh) { const u = (o.material as THREE.ShaderMaterial).uniforms; if (u.uAmt) u.uAmt.value = amount; if (u.uLens) u.uLens.value = lens; } });
-    gl.render(scene, bust ? this.persp : this.ortho);
+    const { gl, cam } = this, p = this.refresh(this.shown), lens = LENS[this.lens], u = p.halo.uniforms; gl.setRenderTarget(target); gl.clear();
+    // the halo keeps the photo's colours around the frame, so glass panels have something real to refract
+    u.uLens.value = lens; u.uMap.value.set((cam.right - cam.left) / p.size.x, -(cam.top - cam.bottom) / p.size.y, cam.left / p.size.x, -cam.bottom / p.size.y); drawQuad(gl, p.halo, target);
+    for (const m of p.all) { m.uniforms.uAmt.value = amount; m.uniforms.uLens.value = lens; }
+    gl.render(p.scene, cam);
   }
 
   /** Landmark position on screen (CSS px) for overlays. */
   project(i: number, after: boolean): [number, number] {
-    const p = this.face.position, d = this.model.out.disp, a = after ? this.amount : 0, v = new THREE.Vector3(p[i * 3] + d[i * 3] * a, p[i * 3 + 1] + d[i * 3 + 1] * a, p[i * 3 + 2] + d[i * 3 + 2] * a), { w, h } = this.size;
-    let cam: THREE.Camera = this.persp;
-    if (this.view !== 'bust') {
-      const f = this.face.views[this.view], R = f.R, q = [d[i * 3] * a, d[i * 3 + 1] * a, d[i * 3 + 2] * a]; cam = this.ortho;
-      v.set((f.uv[i * 2] * f.width) / f.ppm + R[0] * q[0] + R[1] * q[1] + R[2] * q[2], (-f.uv[i * 2 + 1] * f.height) / f.ppm + R[3] * q[0] + R[4] * q[1] + R[5] * q[2], 0);
-    }
-    v.project(cam); return [(v.x * 0.5 + 0.5) * w, (0.5 - v.y * 0.5) * h];
+    const f = this.face.views[this.shown], R = f.R, a = after ? this.amount : 0, [x, y, z] = [0, 1, 2].map((c) => this.model.out.disp[i * 3 + c] * a), { w, h } = this.size;
+    const v = new THREE.Vector3((f.uv[i * 2] * f.width) / f.ppm + R[0] * x + R[1] * y + R[2] * z, (-f.uv[i * 2 + 1] * f.height) / f.ppm + R[3] * x + R[4] * y + R[5] * z, 0).project(this.cam);
+    return [(v.x * 0.5 + 0.5) * w, (0.5 - v.y * 0.5) * h];
+  }
+
+  /** Runs `draw` with a temporary layout and puts everything back. */
+  private aside<R>(view: number, lens: Lens, w: number, h: number, pan: (at: (p: ArrayLike<number>) => [number, number], v: View) => { x: number; y: number; half: number }, run: () => R): R {
+    const keep = { shown: this.shown, lens: this.lens, size: this.size, insets: this.insets, pan: this.pan }; Object.assign(this, { shown: view, lens, size: { w, h, dpr: 1 }, insets: { left: 0, top: 0, right: 0, bottom: 0 } });
+    this.pan = pan((p) => this.onPhoto(p), this.face.views[view]); try { return run(); } finally { Object.assign(this, keep); }
   }
 
   /** Frontal photo at a fixed physical scale, read back for the skin indices. `at`: pixel positions of the face vertices. */
   sample(amount: number, size = 512, half = 88) {
-    const rt = new THREE.WebGLRenderTarget(size, size, { depthBuffer: true }), keep = { view: this.view, lens: this.lens, size: this.size, insets: this.insets, pan: { ...this.pan } }, v = this.face.views[0], c = this.onPhoto([0, -30, 0], v), data = new Uint8Array(size * size * 4);
-    this.view = 0; this.lens = 'real'; this.size = { w: size, h: size, dpr: 1 }; this.insets = { left: 0, top: 0, right: 0, bottom: 0 }; Object.assign(this.pan, { x: c[0], y: c[1], half });
-    this.setCameras(size, size); this.gl.setRenderTarget(rt); this.pass(amount, rt); this.gl.readRenderTargetPixels(rt, 0, 0, size, size, data); this.gl.setRenderTarget(null); rt.dispose();
-    Object.assign(this, { view: keep.view, lens: keep.lens, size: keep.size, insets: keep.insets }); Object.assign(this.pan, keep.pan);
-    const at = new Int32Array(T.count).fill(-1), R = v.R, N = this.face.normal, k = size / (2 * half);
+    const v = this.face.views[0], data = new Uint8Array(size * size * 4), at = new Int32Array(T.count).fill(-1), R = v.R, N = this.face.normal, k = size / (2 * half); let c: [number, number] = [0, 0];
+    this.aside(0, 'real', size, size, (on) => { c = on([0, -30, 0]); return { x: c[0], y: c[1], half }; }, () => {
+      const rt = new THREE.WebGLRenderTarget(size, size, { depthBuffer: true }); this.setCamera(size, size); this.pass(amount, rt); this.gl.readRenderTargetPixels(rt, 0, 0, size, size, data); this.gl.setRenderTarget(null); rt.dispose();
+    });
     for (let i = 0; i < T.count; i++) { if (this.model.skin[i] < 0.8 || R[6] * N[i * 3] + R[7] * N[i * 3 + 1] + R[8] * N[i * 3 + 2] < 0.45) continue; const x = Math.round(((v.uv[i * 2] * v.width) / v.ppm - c[0]) * k + size / 2), y = Math.round(((-v.uv[i * 2 + 1] * v.height) / v.ppm - c[1]) * k + size / 2); if (x > 0 && y > 0 && x < size && y < size) at[i] = y * size + x; }
     return { data, at, size, perMm: k };
   }
 
-  /** Renders one state off the main layout and returns it as a 2D canvas (for the report). */
-  snapshot(width: number, height: number, amount: number, opt: { view?: number | 'bust'; yaw?: number; lens?: Lens; half?: number; y?: number } = {}): HTMLCanvasElement {
-    const keep = { size: this.size, insets: this.insets, view: this.view, lens: this.lens, pan: { ...this.pan }, orbit: { ...this.orbit } };
-    this.insets = { left: 0, top: 0, right: 0, bottom: 0 }; this.view = opt.view ?? this.view; this.lens = opt.lens ?? 'real';
-    this.size = { w: width, h: height, dpr: 1 }; this.gl.setPixelRatio(1); this.gl.setSize(width, height, false);
-    if (this.view === 'bust') Object.assign(this.orbit, { yaw: opt.yaw ?? 0, pitch: 0, half: opt.half ?? 125, x: 0, y: opt.y ?? -40, z: -78 });
-    else { const c = this.onPhoto([0, opt.y ?? -38, 0], this.face.views[this.view]); // stay inside the picture, clear of its soft edge
-      const v = this.face.views[this.view], w = v.width / v.ppm - 28, h = v.height / v.ppm - 28, r = width / height, half = Math.min(opt.half ?? 110, h / 2, w / 2 / r); Object.assign(this.pan, { half, x: clampN(c[0], 14 + half * r, 14 + w - half * r), y: clampN(c[1], -14 - h + half, -14 - half) }); }
-    this.draw(null, amount);
-    const c = document.createElement('canvas'); c.width = width; c.height = height; c.getContext('2d')!.drawImage(this.canvas, 0, 0);
-    this.size = keep.size; this.insets = keep.insets; this.view = keep.view; this.lens = keep.lens; Object.assign(this.pan, keep.pan); Object.assign(this.orbit, keep.orbit);
-    this.gl.setPixelRatio(this.size.dpr); this.gl.setSize(this.size.w, this.size.h, false); this.draw();
-    return c;
+  /** Renders one photo off the main layout and returns it as a 2D canvas (for the report). */
+  snapshot(width: number, height: number, amount: number, view: number, half = 118): HTMLCanvasElement {
+    const out = document.createElement('canvas'); out.width = width; out.height = height; this.gl.setPixelRatio(1); this.gl.setSize(width, height, false);
+    this.aside(view, 'real', width, height, (on, v) => { // stay inside the picture, clear of its soft edge
+      const c = on([0, -38, -45]), w = v.width / v.ppm - 28, h = v.height / v.ppm - 28, r = width / height, q = Math.min(half, h / 2, w / 2 / r); return { half: q, x: clampN(c[0], 14 + q * r, 14 + w - q * r), y: clampN(c[1], -14 - h + q, -14 - q) };
+    }, () => { this.draw(null, amount); out.getContext('2d')!.drawImage(this.canvas, 0, 0); });
+    this.gl.setPixelRatio(this.size.dpr); this.gl.setSize(this.size.w, this.size.h, false); this.draw(); return out;
   }
 }
 
@@ -334,12 +243,9 @@ function eyeTriangles() {
   for (let e = 0; e < 2; e++) for (let r = 0; r + 1 < EYE_ROWS; r++) for (let c = 0; c + 1 < cols; c++) { const a = (e * EYE_ROWS + r) * cols + c, b = a + cols; t.push(a, b, a + 1, a + 1, b, b + 1); }
   return Uint16Array.from(t);
 }
-const eyeUniform = (e: EyeModel) => ({ o: new THREE.Vector2(...e.o), ex: new THREE.Vector2(...e.ex), ey: new THREE.Vector2(...e.ey), len: e.len, up: new THREE.Vector3(...(e.upper as [number, number, number])), lo: new THREE.Vector3(...(e.lower as [number, number, number])), iris: new THREE.Vector2(...e.iris), r: e.r });
+const eyeUniform = (e: EyeModel) => ({ o: new THREE.Vector2(...e.o), ex: new THREE.Vector2(...e.ex), ey: new THREE.Vector2(...e.ey), len: e.len, up: new THREE.Vector4().fromArray(e.upper), lo: new THREE.Vector4().fromArray(e.lower), iris: new THREE.Vector2(...e.iris), r: new THREE.Vector2(e.r * e.narrow, e.r) });
 
-/**
- * Concentric rings around the projected silhouette. They repeat the contour's displacement and fade it out over ~5 cm,
- * so the jaw line can move without tearing or smearing the hair, neck and background.
- */
+/** Concentric rings around the projected silhouette: they carry skin treatments past the edge of the face mesh, onto forehead and neck. */
 function ringGeometry(face: Face, k: number) {
   const v = face.views[k], sx = v.width / v.ppm, sy = v.height / v.ppm, n = T.count, X = (i: number) => v.uv[i * 2] * sx, Y = (i: number) => -v.uv[i * 2 + 1] * sy;
   let cx = 0, cy = 0; for (let i = 0; i < n; i++) { cx += X(i) / n; cy += Y(i) / n; }
@@ -355,36 +261,49 @@ function ringGeometry(face: Face, k: number) {
     if (r + 1 < RINGS.length) { const b = r * SECTORS + ((s + 1) % SECTORS); idx.push(j, b, j + SECTORS, b, b + SECTORS, j + SECTORS); }
   } });
   const geometry = new THREE.BufferGeometry(), put = (n: string, a: Float32Array | Uint8Array, k: number, norm = false) => geometry.setAttribute(n, new THREE.BufferAttribute(a, k, norm));
-  put('position', pos, 3); put('normal', nrm, 3); put('aNormal1', nrm, 3); put('uv', uv, 2); put('aEye', uv, 2); put('aSkin', skin, 1); put('aRim', new Float32Array(m).fill(1), 1); put('aDisp', new Float32Array(m * 3), 3);
+  put('position', pos, 3); put('normal', nrm, 3); put('aNormal1', nrm, 3); put('uv', uv, 2); put('aSkin', skin, 1); put('aRim', new Float32Array(m), 1); put('aInner', new Float32Array(m), 1); put('aDisp', new Float32Array(m * 3), 3);
   put('aFxA', new Uint8Array(m * 4), 4, true); put('aFxB', new Uint8Array(m * 4), 4, true); geometry.setIndex(idx);
   return { geometry, anchor, skin };
 }
 
-const NEAR = 10;
-function driftOf(face: Face, v: View, uv: Float32Array): Drift {
-  const sx = v.width / v.ppm, sy = v.height / v.ppm, n = uv.length / 2, idx = new Uint16Array(n * NEAR), w = new Float32Array(n * NEAR), seen = Array.from({ length: 468 }, (_, i) => i).filter((i) => v.R[6] * face.normal[i * 3] + v.R[7] * face.normal[i * 3 + 1] + v.R[8] * face.normal[i * 3 + 2] > -0.12);
-  for (let p = 0; p < n; p++) {
-    const best = seen.map((i): [number, number] => [((v.uv[i * 2] - uv[p * 2]) * sx) ** 2 + ((v.uv[i * 2 + 1] - uv[p * 2 + 1]) * sy) ** 2, i]).sort((a, b) => a[0] - b[0]).slice(0, NEAR), fade = 1 - smooth(6, 48, Math.sqrt(best[0][0])), k = best.map(([d]) => 1 / (d + 6) ** 2), sum = k.reduce((a, b) => a + b, 0);
-    best.forEach(([, i], q) => { idx[p * NEAR + q] = i; w[p * NEAR + q] = (k[q] / sum) * fade; });
-  }
-  return { idx, w };
-}
-function follow({ idx, w }: Drift, disp: Float32Array, to: Float32Array) {
-  for (let p = 0; p < to.length / 3; p++) { let x = 0, y = 0, z = 0; for (let q = p * NEAR; q < (p + 1) * NEAR; q++) { const i = idx[q] * 3; x += w[q] * disp[i]; y += w[q] * disp[i + 1]; z += w[q] * disp[i + 2]; } to[p * 3] = x; to[p * 3 + 1] = y; to[p * 3 + 2] = z; }
-}
-function updateRing({ mesh, anchor, skin, drift }: Ring, out: Outcome) {
-  const g = mesh.geometry, disp = g.getAttribute('aDisp') as THREE.BufferAttribute, fa = g.getAttribute('aFxA') as THREE.BufferAttribute, fb = g.getAttribute('aFxB') as THREE.BufferAttribute;
-  const around = (get: (s: number) => number) => { let v = Float32Array.from({ length: SECTORS }, (_, s) => get(s)); for (let it = 0; it < 3; it++) v = v.map((x, s) => (v[(s + SECTORS - 1) % SECTORS] + 2 * x + v[(s + 1) % SECTORS]) / 4); return v; };
-  const last = RINGS[RINGS.length - 1];
-  if (drift) follow(drift, out.disp, disp.array as Float32Array);
-  else for (let c = 0; c < 3; c++) { const v = around((s) => out.disp[anchor[s] * 3 + c]); RINGS.forEach((d, r) => { const f = 1 - smooth(6, last, d), exact = d > 0 ? 0 : 1; for (let s = 0; s < SECTORS; s++) disp.array[(r * SECTORS + s) * 3 + c] = (exact ? out.disp[anchor[s] * 3 + c] : v[s]) * f; }); }
-  for (let c = 0; c < 8; c++) { const v = around((s) => out.fx[anchor[s] * 8 + c]), t = c < 4 ? fa : fb; for (let j = 0; j < skin.length; j++) t.array[j * 4 + (c & 3)] = v[j % SECTORS]; }
-  disp.needsUpdate = fa.needsUpdate = fb.needsUpdate = true;
+/** 0 where the face ends against the background, 1 where an edge (the far side of the nose) lies in front of more face. */
+function innerOf(v: View, eyes: Float32Array): Float32Array {
+  const cell = 1.5, sx = v.width / v.ppm / cell, sy = v.height / v.ppm / cell, w = Math.ceil(sx) + 3, h = Math.ceil(sy) + 3, d = new Float32Array(w * h), at = (uv: Float32Array, i: number) => clampN(Math.round(uv[i * 2 + 1] * sy) + 1, 1, h - 2) * w + clampN(Math.round(uv[i * 2] * sx) + 1, 1, w - 2);
+  for (const uv of [v.uv, eyes]) for (let i = 0; i < uv.length / 2; i++) { const c = at(uv, i); for (let y = -w; y <= w; y += w) for (let x = -1; x <= 1; x++) d[c + y + x] = 1e3; }
+  for (let i = w + 1; i < d.length - w; i++) d[i] = Math.min(d[i], d[i - 1] + 1, d[i - w] + 1, d[i - w - 1] + 1.4, d[i - w + 1] + 1.4); // distance to the outside, in cells
+  for (let i = d.length - w - 2; i > w; i--) d[i] = Math.min(d[i], d[i + 1] + 1, d[i + w] + 1, d[i + w + 1] + 1.4, d[i + w - 1] + 1.4);
+  return Float32Array.from({ length: T.count }, (_, i) => smooth(2.4, 4.8, d[at(v.uv, i)]));
 }
 
-/** Median atlas resolution in px/mm, so the same physical filter bank applies in atlas space. */
-function atlasScale(face: Face, res: number) {
-  const p = face.position, q = T.uv, s: number[] = [];
-  for (let i = 0; i < T.tris.length; i += 3 * 7) { const a = T.tris[i], b = T.tris[i + 1], mm = Math.hypot(p[a * 3] - p[b * 3], p[a * 3 + 1] - p[b * 3 + 1], p[a * 3 + 2] - p[b * 3 + 2]); if (mm > 0.2) s.push((Math.hypot(q[a * 2] - q[b * 2], q[a * 2 + 1] - q[b * 2 + 1]) * res) / mm); }
-  return s.sort((x, y) => x - y)[s.length >> 1];
+const NEAR = 10, CELL = 6, SPREAD = 48, COLS = GRID[0] + 1; // cell and spread in mm
+/** Ties the grid points of the photo to the surface vertices seen next to them. The vertices are sorted into cells first, so each point only looks around itself. */
+function driftOf(face: Face, v: View, uv: Float32Array): Drift {
+  const sx = v.width / v.ppm, sy = v.height / v.ppm, n = uv.length / 2, idx = new Uint16Array(n * NEAR), w = new Float32Array(n * NEAR), N = face.normal, cols = Math.ceil(sx / CELL), rows = Math.ceil(sy / CELL), cells: number[][] = Array.from({ length: cols * rows }, () => []);
+  const R = v.R, U = v.uv, seen: number[] = [], add = (x: number, y: number, id: number) => { const c = Math.floor(x / CELL), r = Math.floor(y / CELL); if (c >= 0 && r >= 0 && c < cols && r < rows) { cells[r * cols + c].push(id); seen[id * 2] = x; seen[id * 2 + 1] = y; } }; // mm on the photo
+  for (let i = 0; i < T.count; i++) if (R[6] * N[i * 3] + R[7] * N[i * 3 + 1] + R[8] * N[i * 3 + 2] > -0.12) add(U[i * 2] * sx, U[i * 2 + 1] * sy, i);
+  BELOW.forEach(({ a, b, t, off: [x, y, z] }, j) => add((U[a * 2] * (1 - t) + U[b * 2] * t) * sx + R[0] * x + R[1] * y + R[2] * z, (U[a * 2 + 1] * (1 - t) + U[b * 2 + 1] * t) * sy - (R[3] * x + R[4] * y + R[5] * z), T.count + j));
+  const under: [number, number][] = [], near = new Uint16Array(NEAR), dist = new Float32Array(NEAR);
+  for (let p = 0; p < n; p++) {
+    const x = uv[p * 2] * sx, y = uv[p * 2 + 1] * sy, c = Math.floor(x / CELL), r = Math.floor(y / CELL); dist.fill(1e9);
+    for (let ring = 0; ring * CELL < SPREAD + CELL && dist[NEAR - 1] > ((ring - 1) * CELL) ** 2; ring++) for (let b = Math.max(0, r - ring); b <= Math.min(rows - 1, r + ring); b++) for (let a = c - ring; a <= c + ring; a += Math.abs(b - r) === ring ? 1 : Math.max(1, 2 * ring)) {
+      if (a >= 0 && a < cols) for (const i of cells[b * cols + a]) { const d = (seen[i * 2] - x) ** 2 + (seen[i * 2 + 1] - y) ** 2; if (d >= dist[NEAR - 1]) continue; let q = NEAR - 1; for (; q > 0 && dist[q - 1] > d; q--) { dist[q] = dist[q - 1]; near[q] = near[q - 1]; } dist[q] = d; near[q] = i; }
+    }
+    const fade = 1 - smooth(6, SPREAD, Math.sqrt(dist[0])); if (!fade) continue; let sum = 0; for (let q = 0; q < NEAR; q++) sum += 1 / (dist[q] + 6) ** 2;
+    for (let q = 0; q < NEAR; q++) { idx[p * NEAR + q] = near[q]; w[p * NEAR + q] = (fade / (dist[q] + 6) ** 2) / sum; }
+    let share = 0; for (let q = 0; q < NEAR; q++) if (near[q] >= T.count) share += 1 / (dist[q] + 6) ** 2 / sum;
+    if (share > 0.02 && p > COLS && p < n - COLS - 1) under.push([p, share]);
+  }
+  return { idx, w, under };
+}
+function follow({ idx, w, under }: Drift, disp: Float32Array, to: Float32Array) {
+  for (let p = 0; p < to.length / 3; p++) { let x = 0, y = 0, z = 0; for (let q = p * NEAR; q < (p + 1) * NEAR; q++) { const i = idx[q] * 3; x += w[q] * disp[i]; y += w[q] * disp[i + 1]; z += w[q] * disp[i + 2]; } to[p * 3] = x; to[p * 3 + 1] = y; to[p * 3 + 2] = z; }
+  for (let pass = 0, r = COLS * 3; pass < 8; pass++) for (const [p, k] of under) for (let c = p * 3, e = c + 3; c < e; c++) to[c] += k * ((to[c - 3] + to[c + 3] + to[c - r] + to[c + r]) / 4 - to[c]);
+}
+function updateRing({ mesh, anchor, skin }: Ring, out: Outcome, grid: Float32Array) {
+  const g = mesh.geometry, disp = g.getAttribute('aDisp') as THREE.BufferAttribute, fa = g.getAttribute('aFxA') as THREE.BufferAttribute, fb = g.getAttribute('aFxB') as THREE.BufferAttribute;
+  const around = (get: (s: number) => number) => { let v = Float32Array.from({ length: SECTORS }, (_, s) => get(s)); for (let it = 0; it < 3; it++) v = v.map((x, s) => (v[(s + SECTORS - 1) % SECTORS] + 2 * x + v[(s + 1) % SECTORS]) / 4); return v; };
+  const uv = g.getAttribute('uv').array; // it moves exactly as the photo below it does
+  for (let j = 0; j < skin.length; j++) { const x = clampN(uv[j * 2], 0, 1) * GRID[0], y = clampN(uv[j * 2 + 1], 0, 1) * GRID[1], c = Math.min(GRID[0] - 1, x | 0), r = Math.min(GRID[1] - 1, y | 0), a = x - c, b = y - r, p = (r * COLS + c) * 3, q = p + COLS * 3; for (let k = 0; k < 3; k++) disp.array[j * 3 + k] = (grid[p + k] * (1 - a) + grid[p + 3 + k] * a) * (1 - b) + (grid[q + k] * (1 - a) + grid[q + 3 + k] * a) * b; }
+  for (let c = 0; c < 8; c++) { const v = around((s) => out.fx[anchor[s] * 8 + c]), t = c < 4 ? fa : fb; for (let j = 0; j < skin.length; j++) t.array[j * 4 + (c & 3)] = v[j % SECTORS]; }
+  disp.needsUpdate = fa.needsUpdate = fb.needsUpdate = true;
 }

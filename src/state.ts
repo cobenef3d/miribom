@@ -4,13 +4,13 @@ import { PARAMS, PROCEDURES, sanitize, type Focus, type Plan } from './core/proc
 import { skinIndex, type SkinIndex } from './core/skinindex';
 import { buildSubject, mount, type Subject } from './engine';
 import { Stage, type Frame, type Lens } from './render/stage';
-import { CaptureError, fromFiles, score, type Shot3, type Slot } from './vision/capture';
+import { anglesOf, CaptureError, fromFiles, frontOf, SIDE, type Shot3, type Shots, type Sweep } from './vision/capture';
 import { loadDetector } from './vision/detector';
 
 export type Phase = 'start' | 'camera' | 'review' | 'studio';
-export const SLOTS: Slot[] = ['front', 'left', 'right'], SLOT_NAME: Record<Slot, string> = { front: '정면', left: '왼쪽 35°', right: '오른쪽 35°' };
 export const phase = signal<Phase>('start');
-export const shots = signal<Partial<Record<Slot, Shot3>>>({});
+export const shots = signal<Shots>({}), front = computed(() => frontOf(shots.value));
+export const rest = computed(() => { const a = anglesOf(shots.value).filter((x) => x !== front.value?.angle); return { turned: a.filter((x) => Math.abs(x) !== SIDE), sides: a.filter((x) => Math.abs(x) === SIDE) }; });
 export const pd = signal<number | null>(null);
 export const task = signal<{ label: string; ratio: number } | null>(null);
 export const toast = signal<{ text: string; bad?: boolean } | null>(null);
@@ -27,8 +27,8 @@ const paint = () => new Promise<void>((r) => requestAnimationFrame(() => setTime
 
 // ---------------------------------------------------------------------------------------------- engine
 export const canvas = document.createElement('canvas');
-let stage: Stage | undefined, subject: Subject | undefined;
-export const getStage = () => (stage ??= new Stage(canvas, () => { if (subject) { mount(stage!, subject); stage!.update(plan.value); } }));
+let stage: Stage | undefined, subject: Subject<Shot3> | undefined;
+export const getStage = () => (stage ??= new Stage(canvas, () => { if (subject) { mount(stage!, subject); stage!.update(plan.value); ahead(); } }));
 export const getSubject = () => subject;
 
 async function guard<T>(label: string, run: () => Promise<T>): Promise<T | undefined> {
@@ -42,36 +42,46 @@ async function guard<T>(label: string, run: () => Promise<T>): Promise<T | undef
 const progress = (label: string, from: number, to: number) => (r: number) => { task.value = { label, ratio: from + (to - from) * r }; };
 
 export const warmUp = () => loadDetector(progress('얼굴 인식 모델을 준비하는 중', 0, 1)).finally(() => (task.value = null));
-/** Runs detection on photos or videos and merges the best shot of every direction. */
+const sidesOnly = () => (demo.value ? {} : Object.fromEntries(rest.value.sides.map((a) => [a, shots.value[a]])));
+/** Photos are added to what is there; a video shows one turning head, so it replaces the earlier one. */
 export const addFiles = (files: File[]) => guard('얼굴 인식 모델을 준비하는 중', async () => {
   if (!files.length) return;
   await loadDetector(progress('얼굴 인식 모델을 준비하는 중', 0, 0.45));
   const found = await fromFiles(files, getStage().maxPhoto, (r, label) => { task.value = { label, ratio: 0.45 + r * 0.55 }; });
-  const base = demo.value ? {} : shots.value;
-  batch(() => { shots.value = { ...base, ...found }; demo.value = false; phase.value = 'review'; });
-  if (!shots.value.front) say('정면 사진이 한 장 더 필요합니다.');
+  batch(() => { shots.value = { ...(demo.value || found.turned ? sidesOnly() : shots.value), ...found.shots }; demo.value = false; phase.value = 'review'; });
+  if (!front.value) say('정면 사진이 한 장 더 필요합니다.');
 });
-export function keepShot(s: Shot3) { const old = shots.value[s.slot]; if (!old || demo.value || score(s) >= score(old) - 5) shots.value = { ...(demo.value ? {} : shots.value), [s.slot]: s }; demo.value = false; }
-export function dropShot(slot: Slot) { const q = { ...shots.value }; delete q[slot]; shots.value = q; }
+/** Takes over a recording from the camera. False when it has to be repeated. */
+export const keepSweep = (sweep: Sweep) => guard('찍은 장면을 정리하는 중', async () => {
+  const found = await sweep.finish((ratio) => { task.value = { label: '찍은 장면을 정리하는 중', ratio }; });
+  if (!frontOf(found)) throw new CaptureError('정면 장면이 흐립니다. 한 번만 다시 찍어 주세요.');
+  batch(() => { shots.value = { ...sidesOnly(), ...found }; demo.value = false; phase.value = 'review'; }); return true;
+});
+export function dropShots(angles: number[]) { shots.value = Object.fromEntries(Object.entries(shots.value).filter(([a]) => !angles.includes(+a))); }
 
 export const openDemo = (name: string) => guard('예시 얼굴을 여는 중', async () => {
   await loadDetector(progress('얼굴 인식 모델을 준비하는 중', 0, 0.6));
   const files = await Promise.all(['', '-left', '-right'].map(async (v) => { const r = await fetch(new URL(`samples/${name}${v}.jpg`, document.baseURI)); if (!r.ok) throw new Error(`sample ${r.status}`); return new File([await r.blob()], 'sample.jpg', { type: 'image/jpeg' }); }));
-  shots.value = await fromFiles(files, getStage().maxPhoto, (r) => { task.value = { label: '예시 얼굴을 여는 중', ratio: 0.6 + r * 0.05 }; });
+  shots.value = (await fromFiles(files, getStage().maxPhoto, (r) => { task.value = { label: '예시 얼굴을 여는 중', ratio: 0.6 + r * 0.05 }; })).shots;
   demo.value = true; await build();
 });
-export const openStudio = () => guard('3D 얼굴을 만드는 중', build);
+export const openStudio = () => guard('얼굴을 재는 중', build);
 
 async function build() {
-  const list = SLOTS.map((s) => shots.value[s]).filter((s): s is Shot3 => !!s);
-  if (!shots.value.front) throw new CaptureError('정면 사진이 필요합니다.');
-  task.value = { label: '3D 얼굴을 만드는 중', ratio: 0.65 }; await paint();
-  subject = await buildSubject(list, pd.value ?? undefined);
+  const first = front.value; if (!first) throw new CaptureError('정면 사진이 필요합니다.');
+  task.value = { label: '얼굴을 재는 중', ratio: 0.65 }; await paint();
+  subject = buildSubject([first, ...[...rest.value.turned, ...rest.value.sides].map((a) => shots.value[a])], pd.value ?? undefined);
   task.value = { label: '피부를 분석하는 중', ratio: 0.85 }; await paint();
-  const s = getStage(); mount(s, subject); skinBase = undefined;
-  batch(() => { plan.value = {}; undoStack.value = []; redoStack.value = []; view.value = 'photo'; photo.value = 'front'; aim = PROCEDURES.find((x) => x.id === current.value)!.focus; lens.value = 'real'; split.value = null; metric.value = null; yaw.value = 0; phase.value = 'studio'; });
-  shown = {}; measure(); s.fitView(true);
+  const s = getStage(), { captures, face } = subject; mount(s, subject); skinBase = undefined;
+  batch(() => {
+    frames.value = captures.map((c, k) => ({ k, angle: k ? (Math.abs(c.angle) === SIDE ? c.angle : Math.round(face.views[k].yaw - face.views[0].yaw)) : 0 })).sort((a, b) => a.angle - b.angle);
+    plan.value = {}; undoStack.value = []; redoStack.value = []; angle.value = 0; aim = PROCEDURES.find((x) => x.id === current.value)!.focus; lens.value = 'real'; split.value = null; metric.value = null; phase.value = 'studio';
+  });
+  shown = {}; measure(); s.fitView(true); ahead();
 }
+/** Prepares the remaining photos while nothing else is going on, nearest first, so that turning never has to wait. */
+let later = 0;
+function ahead(ms = 60) { clearTimeout(later); later = window.setTimeout(() => { if (phase.value !== 'studio') return; if (pending) ahead(300); else if (stage?.prepare()) ahead(); }, ms); }
 
 // ---------------------------------------------------------------------------------------------- plan
 export const plan = signal<Plan>({});
@@ -103,22 +113,30 @@ function glide(to: Plan) {
 export const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // ---------------------------------------------------------------------------------------------- view
-export const view = signal<'photo' | 'bust'>('photo'), photo = signal<Slot>('front'), lens = signal<Lens>('real'), split = signal<number | null>(null), peek = signal(false), yaw = signal(0);
+/** The photos that can be shown, from the right turn to the left one. `angle`: + towards the person's own left. */
+export interface Turn { k: number; angle: number }
+export const frames = signal<Turn[]>([]), angle = signal(0), lens = signal<Lens>('real'), split = signal<number | null>(null), peek = signal(false);
+const nearest = (deg: number) => frames.value.reduce((a, b) => (Math.abs(b.angle - deg) < Math.abs(a.angle - deg) ? b : a), { k: 0, angle: 0 });
+export const frame = computed(() => nearest(angle.value)), reach = computed(() => Math.max(0, ...frames.value.map((f) => Math.abs(f.angle))));
+/** A frontal photo alone says nothing about depth, so nothing that depends on it is shown. */
+export const deep = computed(() => reach.value >= 20);
+export function turnTo(deg: number) { angle.value = Math.min(reach.value, Math.max(-reach.value, deg)); }
+/** Moves on to the next photo in that direction. */
+export function step(dir: 1 | -1) { const l = frames.value, i = l.findIndex((f) => f.k === frame.value.k); turnTo(l[Math.min(l.length - 1, Math.max(0, i + dir))].angle); }
+/** The photo that shows forward and backward changes best. */
+export function turnAside(deg: number) { const best = [nearest(deg), nearest(-deg)].sort((a, b) => Math.abs(Math.abs(a.angle) - deg) - Math.abs(Math.abs(b.angle) - deg)); turnTo(best[0].angle); }
 export const current = signal('eye'), tab = signal<'surgery' | 'skin' | 'numbers'>('surgery'), metric = signal<string | null>(null), frameTick = signal(0);
-export const slotsLoaded = computed(() => SLOTS.filter((s) => shots.value[s]));
-const FOCUS: Record<Focus, Frame> = { face: { at: [0, -36, 0], half: 118 }, eyes: { at: [0, 2, 0], half: 60 }, nose: { at: [0, -26, 0], half: 58 }, jaw: { at: [0, -68, 0], half: 84 }, cheek: { at: [0, -30, 0], half: 74 }, forehead: { at: [0, 18, 0], half: 72 } };
+const FOCUS: Record<Focus, Frame> = { face: { at: [0, -36, -45], half: 118 }, eyes: { at: [0, 2, -8], half: 60 }, nose: { at: [0, -26, -4], half: 58 }, jaw: { at: [0, -68, -40], half: 84 }, cheek: { at: [0, -30, -30], half: 74 }, forehead: { at: [0, 18, -25], half: 72 } };
 
 export function syncView() { // pushes view signals to the renderer
   const s = stage; if (!s || !subject) return;
-  const next = view.value === 'bust' ? 'bust' : Math.max(0, slotsLoaded.value.indexOf(photo.value));
-  const changed = s.view !== next; s.still = calm(); s.view = next; s.lens = lens.value; s.split = split.value; s.amountGoal = peek.value ? 0 : 1; if (changed) refocus(true); s.invalidate();
+  s.still = calm(); s.view = frame.value.k; s.lens = lens.value; s.split = split.value; s.amountGoal = peek.value ? 0 : 1; s.invalidate();
 }
 export function refocus(instant = false) {
   const s = stage; if (!s || !subject) return;
   if (aim === 'face' || tab.value === 'numbers') { s.fitView(instant); return; }
-  const f = FOCUS[aim]; s.frame(view.value === 'bust' ? { at: [0, f.at[1], -45], half: Math.max(f.half * 1.25, 80) } : f, instant);
+  s.frame(FOCUS[aim], instant);
 }
-export function look(deg: number) { batch(() => { view.value = 'bust'; yaw.value = deg; }); syncView(); stage?.turn(deg); }
 let aim: Focus = 'eyes';
 /** Keeps the edited region in sight, but leaves the user's own zoom alone while they stay in one region. */
 function follow(patch: Plan) {
@@ -133,7 +151,7 @@ export const readings = signal<Reading[]>([]), skinReadings = signal<{ before: S
 let skinBase: SkinIndex | undefined, skinTimer = 0;
 function measure() {
   if (!subject) return; const a = subject.face.points, b = subject.model.landmarksAfter();
-  readings.value = METRICS.map((m) => ({ id: m.id, before: m.get(a), after: m.get(b) }));
+  readings.value = METRICS.filter((m) => m.view === 'front' || deep.value).map((m) => ({ id: m.id, before: m.get(a), after: m.get(b) }));
   clearTimeout(skinTimer); if (tab.value === 'numbers') skinTimer = window.setTimeout(measureSkin, 260);
 }
 export function measureSkin() {

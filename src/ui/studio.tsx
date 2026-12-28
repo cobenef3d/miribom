@@ -22,24 +22,34 @@ function Viewport() {
     fit(); S.syncView(); S.refocus(true); s.onFrame = () => { if (S.metric.peek()) S.frameTick.value++; };
     const ro = new ResizeObserver(() => { fit(); S.refocus(true); }); ro.observe(el); const sheet = document.querySelector('.panels'); if (sheet) ro.observe(sheet);
     const mo = new MutationObserver(fit); mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] }); const mq = matchMedia('(prefers-color-scheme: dark)'); mq.addEventListener('change', fit);
-    // one finger or mouse: pan / turn · two fingers: pinch and pan · wheel: zoom
+    // one finger or mouse: sideways turns the head, up and down moves the picture · two fingers: pinch and move · wheel: zoom
+    let way: 'turn' | 'move' | null = null, from = { x: 0, y: 0 };
     const at = new Map<number, { x: number; y: number }>(), mid = () => { const [a, b] = [...at.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) }; };
-    const down = (e: PointerEvent) => { c.setPointerCapture(e.pointerId); at.set(e.pointerId, { x: e.clientX, y: e.clientY }); };
+    const down = (e: PointerEvent) => { c.setPointerCapture(e.pointerId); at.set(e.pointerId, { x: e.clientX, y: e.clientY }); from = { x: e.clientX, y: e.clientY }; way = S.frames.peek().length < 2 || e.shiftKey || at.size > 1 ? 'move' : null; };
     const move = (e: PointerEvent) => {
       const p = at.get(e.pointerId); if (!p) return;
-      if (at.size === 2) { const a = mid(); p.x = e.clientX; p.y = e.clientY; const b = mid(), r = c.getBoundingClientRect(); if (a.d > 0 && b.d > 0) s.zoom(a.d / b.d, b.x - r.left, b.y - r.top); if (S.view.peek() === 'photo') s.drag(b.x - a.x, b.y - a.y); return; }
-      if (at.size === 1) { s.drag(e.clientX - p.x, e.clientY - p.y); if (S.view.peek() === 'bust') S.yaw.value = NaN; } p.x = e.clientX; p.y = e.clientY;
+      if (at.size === 2) { const a = mid(); p.x = e.clientX; p.y = e.clientY; const b = mid(), r = c.getBoundingClientRect(); if (a.d > 0 && b.d > 0) s.zoom(a.d / b.d, b.x - r.left, b.y - r.top); s.drag(b.x - a.x, b.y - a.y); return; }
+      const dx = e.clientX - from.x, dy = e.clientY - from.y; if (!way && Math.hypot(dx, dy) > 5) way = Math.abs(dx) > Math.abs(dy) ? 'turn' : 'move';
+      if (way === 'move') s.drag(e.clientX - p.x, e.clientY - p.y); else if (way === 'turn') S.turnTo(S.angle.peek() + (e.clientX - p.x) * 0.3); p.x = e.clientX; p.y = e.clientY;
     };
-    const up = (e: PointerEvent) => { at.delete(e.pointerId); };
+    const up = (e: PointerEvent) => { at.delete(e.pointerId); if (way === 'turn') S.turnTo(S.frame.peek().angle); };
     const wheel = (e: WheelEvent) => { e.preventDefault(); const r = c.getBoundingClientRect(); s.zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * (e.ctrlKey ? 0.012 : 0.0025)), e.clientX - r.left, e.clientY - r.top); };
-    const key = (e: KeyboardEvent) => { const step = 24, k = e.key; if (k === 'ArrowLeft') s.drag(step, 0); else if (k === 'ArrowRight') s.drag(-step, 0); else if (k === 'ArrowUp') s.drag(0, step); else if (k === 'ArrowDown') s.drag(0, -step); else if (k === '+' || k === '=') s.zoom(0.85, r0().x, r0().y); else if (k === '-') s.zoom(1.18, r0().x, r0().y); else return; e.preventDefault(); }, r0 = () => ({ x: c.clientWidth / 2, y: c.clientHeight / 2 });
-    const dbl = () => s.fitView(); c.tabIndex = 0; c.setAttribute('role', 'img'); c.setAttribute('aria-label', '시뮬레이션 화면. 화살표로 이동하고 더하기, 빼기로 확대합니다.');
+    const key = (e: KeyboardEvent) => { const step = 24, k = e.key, many = S.frames.peek().length > 1; if (k === 'ArrowLeft') many ? S.step(-1) : s.drag(step, 0); else if (k === 'ArrowRight') many ? S.step(1) : s.drag(-step, 0); else if (k === 'ArrowUp') s.drag(0, step); else if (k === 'ArrowDown') s.drag(0, -step); else if (k === '+' || k === '=') s.zoom(0.85, r0().x, r0().y); else if (k === '-') s.zoom(1.18, r0().x, r0().y); else return; e.preventDefault(); }, r0 = () => ({ x: c.clientWidth / 2, y: c.clientHeight / 2 });
+    const dbl = () => s.fitView(); c.tabIndex = 0; c.setAttribute('role', 'img'); c.setAttribute('aria-label', '시뮬레이션 화면. 좌우 화살표로 얼굴을 돌리고 더하기, 빼기로 확대합니다.');
     const on: [string, EventListener][] = [['pointerdown', down as EventListener], ['pointermove', move as EventListener], ['pointerup', up as EventListener], ['pointercancel', up as EventListener], ['dblclick', dbl], ['keydown', key as EventListener]];
     on.forEach(([n, f]) => c.addEventListener(n, f)); c.addEventListener('wheel', wheel, { passive: false });
     return () => { ro.disconnect(); mo.disconnect(); mq.removeEventListener('change', fit); on.forEach(([n, f]) => c.removeEventListener(n, f)); c.removeEventListener('wheel', wheel); c.remove(); s.onFrame = undefined; };
   }, []);
-  useSignalEffect(() => { void [S.view.value, S.photo.value, S.lens.value, S.split.value, S.peek.value]; S.syncView(); });
+  useSignalEffect(() => { void [S.frame.value.k, S.lens.value, S.split.value, S.peek.value]; S.syncView(); });
   return <div class="viewport" ref={host}><Ruler /><Wipe /></div>;
+}
+
+/** Which way the head faces. Every mark is a photo that exists; the thumb rests on nothing else. */
+function Turner() {
+  const l = S.frames.value, r = S.reach.value, a = S.frame.value.angle; if (l.length < 2) return null;
+  return <div class="turner glass"><span aria-hidden="true">{l.map((f) => <i key={f.k} class={f.angle ? '' : 'mid'} style={{ left: `${50 + (f.angle / r) * 50}%` }} />)}</span>
+    <input type="range" min={-r} max={r} step={1} value={a} aria-label="얼굴 방향" aria-valuetext={a ? `${a > 0 ? '왼쪽' : '오른쪽'} ${Math.abs(a)}°` : '정면'} onInput={(e) => { S.turnTo(+e.currentTarget.value); e.currentTarget.value = String(S.frame.value.angle); }} onKeyDown={(e) => { const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0; if (d) { e.preventDefault(); S.step(d); } }} />
+    <b aria-hidden="true">{!a ? '정면' : Math.abs(a) === 90 ? '옆모습' : `${Math.abs(a)}°`}</b></div>;
 }
 
 /** Draggable before/after divider. */
@@ -75,10 +85,10 @@ function Slider({ q }: { q: Param }) {
 }
 
 function Adjust({ q }: { q: Procedure }) {
-  const used = S.countOf(q.id), side = q.angle && S.view.value === 'photo';
+  const used = S.countOf(q.id), side = q.angle === 'side', best = side ? 90 : 40, turned = Math.abs(S.frame.value.angle), hint = q.angle && q.angle !== 'front' && turned < Math.min(best, S.reach.value) * 0.6 + (S.deep.value ? 0 : 1);
   return <>
     <header><div><h2>{q.name}</h2><p>{q.desc}</p></div><button type="button" class="mini" disabled={!used} onClick={() => S.clear(q.id)}><Icon n="reset" s={17} />초기화</button></header>
-    {side && <button type="button" class="hint" onClick={() => S.look(q.angle === 'side' ? 90 : 45)}><Icon n="person" s={18} />{q.angle === 'side' ? '높이 변화는 옆모습에서 잘 보입니다' : '입체 변화는 사선에서 잘 보입니다'}<b>3D로 보기</b></button>}
+    {hint && <button type="button" class="hint" onClick={() => (S.deep.value ? S.turnAside(best) : (S.phase.value = 'camera'))}><Icon n="person" s={18} />{side ? '높이 변화는 옆에서 잘 보입니다' : '입체 변화는 비스듬히 잘 보입니다'}<b>{S.deep.value ? '돌려 보기' : '돌려 찍기'}</b></button>}
     <div class="sliders">{q.params.map((x) => <Slider key={x.id} q={x} />)}</div>
     <p class="foot"><i class="usual" />연한 띠는 흔히 계획하는 범위입니다. {q.id === 'graft' ? '주입량의 60%가 남는다고 보고 부피를 계산합니다.' : q.group === 'surgery' ? 'mm는 뼈가 아닌 피부 표면의 이동량입니다.' : '횟수가 늘수록 효과가 완만해지는 반응을 반영했습니다.'}</p>
   </>;
@@ -87,7 +97,7 @@ function Adjust({ q }: { q: Procedure }) {
 const SKIN = [{ k: 'texture', name: '모공·피부결 거칠기' }, { k: 'lines', name: '이마·눈가 주름' }, { k: 'pigment', name: '색소 침착' }, { k: 'redness', name: '홍조' }] as const;
 function Numbers() {
   useEffect(() => { S.measureSkin(); return () => { S.metric.value = null; S.lens.value = 'real'; }; }, []);
-  const pick = (m: Metric) => { if (!m.line) return; S.metric.value = S.metric.value === m.id ? null : m.id; if (S.metric.value) { if (m.view === 'side') S.look(90); else { S.view.value = 'photo'; S.photo.value = 'front'; } S.syncView(); S.getStage().fitView(); } };
+  const pick = (m: Metric) => { if (!m.line) return; S.metric.value = S.metric.value === m.id ? null : m.id; if (S.metric.value) { if (m.view === 'side') S.turnAside(90); else S.turnTo(0); S.syncView(); S.getStage().fitView(); } };
   const skin = S.skinReadings.value;
   return <div class="numbers">
     <section><h2>분석 화면</h2><Segment label="분석 화면" value={S.lens.value} onPick={(v) => (S.lens.value = v)} items={LENSES} /></section>
@@ -95,7 +105,7 @@ function Numbers() {
       <div class="bar-row plain"><span>평균 밝기 (L*)</span><em>{num(skin.before.light, 1)} → {num(skin.after.light, 1)}</em></div></> : <p class="muted">계산하는 중입니다.</p>}</section>
     {(['얼굴', '코', '눈'] as const).map((g) => <section key={g}><h2>{g}</h2>{METRICS.filter((m) => m.group === g).map((m) => { const r = S.readings.value.find((x) => x.id === m.id); if (!r) return null; const u = m.unit === '°' ? '°' : m.unit && ` ${m.unit}`;
       return <button key={m.id} type="button" class="metric" aria-pressed={S.metric.value === m.id} disabled={!m.line} onClick={() => pick(m)}><span>{m.label}{m.ref && <small>참고 {m.ref}{u}</small>}</span><em>{num(r.before, m.digits)}{moved(m, r.before, r.after) && <> → <b>{num(r.after, m.digits)}</b></>}{u}</em></button>; })}</section>)}
-    <p class="foot">항목을 누르면 화면에 측정선이 나타납니다. 사진 축척 오차는 약 ±5%이며 PD를 입력하면 줄어듭니다. 피부 지표는 현재 사진 대비 비율로, 병원 장비 수치와 다릅니다.</p>
+    <p class="foot">항목을 누르면 화면에 측정선이 나타납니다. 사진 축척 오차는 약 ±5%이며 PD를 입력하면 줄어듭니다. 피부 지표는 현재 사진 대비 비율로, 병원 장비 수치와 다릅니다.{!S.deep.value && ' E라인·비순각처럼 옆에서 재는 값은 고개를 돌려 찍은 장면이 있어야 나옵니다.'}</p>
   </div>;
 }
 
@@ -115,12 +125,10 @@ function Panels() {
 }
 
 function Dock() {
-  const slots = S.slotsLoaded.value, lens = S.lens.value, release = () => (S.peek.value = false);
+  const lens = S.lens.value, release = () => (S.peek.value = false);
   return <div class="dock">
     {lens !== 'real' && <p class={`legend glass ${lens}`}>{lens === 'change' ? <><span>−6 mm</span><i /><span>+6 mm</span></> : <><span>적음</span><i /><span>많음</span></>}</p>}
     <div class="dock-row">
-      {S.view.value === 'bust' ? <Segment label="각도" cls="glass" value={S.yaw.value} onPick={S.look} items={[{ v: 0, name: '정면' }, { v: 45, name: '사선' }, { v: 90, name: '옆' }]} />
-        : slots.length > 1 && <Segment label="사진" cls="glass" value={S.photo.value} onPick={(v) => (S.photo.value = v)} items={slots.map((s) => ({ v: s, name: s === 'front' ? '정면' : s === 'left' ? '왼쪽' : '오른쪽' }))} />}
       <div class="compare glass"><button type="button" aria-pressed={S.split.value !== null} onClick={() => { const i = S.getStage().insets, w = S.canvas.clientWidth || 1; S.split.value = S.split.value === null ? (i.left + w - i.right) / 2 / w : null; }}><Icon n="split" />나눠 보기</button>
         <button type="button" class="hold" aria-pressed={S.peek.value} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); S.peek.value = true; }} onPointerUp={release} onPointerCancel={release} onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); S.peek.value = true; } }} onKeyUp={release} onBlur={release} onContextMenu={(e) => e.preventDefault()}><Icon n="eye" />누르면 현재</button></div>
     </div>
@@ -136,11 +144,12 @@ function Report({ close }: { close: () => void }) {
 
 export function Studio() {
   const report = useSignal(false), any = Object.keys(S.plan.value).length > 0;
+  useEffect(() => { if (S.frames.value.length > 1) S.say('얼굴을 좌우로 밀면 돌아갑니다.', false, 4000); }, []);
   useEffect(() => { const key = (e: KeyboardEvent) => { if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z' || (e.target as HTMLElement).matches?.('input[type=text]')) return; e.preventDefault(); e.shiftKey ? S.redo() : S.undo(); }; addEventListener('keydown', key); return () => removeEventListener('keydown', key); }, []);
   return <main class="studio">
     <Viewport />
     <div class="top"><div class="glass pill"><IconButton n="back" label="사진 바꾸기" onClick={() => (S.phase.value = S.demo.value ? 'start' : 'review')} /><span class="mark">미리봄</span></div>
-      <Segment label="보기" cls="glass" value={S.view.value} onPick={(v) => { if (v === 'bust') S.look(Number.isNaN(S.yaw.value) ? 0 : S.yaw.value); else S.view.value = v; }} items={[{ v: 'photo', name: '사진' }, { v: 'bust', name: '3D' }]} />
+      <Turner />
       <div class="glass pill"><IconButton n="undo" label="되돌리기" disabled={!S.canUndo.value} onClick={S.undo} /><IconButton n="redo" label="다시 실행" disabled={!S.canRedo.value} onClick={S.redo} /><IconButton n="reset" label="전체 초기화" cls="wide-only" disabled={!any} onClick={S.clearAll} /><IconButton n="save" label="결과 이미지 저장" onClick={() => (report.value = true)} /></div></div>
     <Dock /><Panels />
     {report.value && <Report close={() => (report.value = false)} />}

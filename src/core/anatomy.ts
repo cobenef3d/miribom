@@ -16,8 +16,8 @@ interface Effect {
   field?: Field;
   /** slider value -> amplitude passed to the field (default: identity) */
   dose?: (v: number) => number;
-  /** field is a thickness profile along the normal, scaled so that its integral equals the retained volume */
-  volume?: boolean;
+  /** field is a thickness profile along the normal, scaled so that its integral equals the retained volume. The value is the share of the graft that lies inside the face mesh; the rest is under the hair. */
+  volume?: number;
   fx?: [Channel, (v: number) => number, Mask][];
 }
 
@@ -28,6 +28,19 @@ const saturate = (max: number, k: number) => (v: number) => max * (1 - Math.exp(
 const sessions = (max: number, perSession: number) => (n: number) => max * (1 - (1 - perSession) ** n);
 const bump = (d: number) => (d < 1 ? (1 - d * d) ** 3 : 0);
 const dome = (d: number) => 1 - smooth(0.25, 1, d), mesa = (d: number) => 1 - smooth(0.6, 1, d);
+
+/**
+ * Skin below the jaw, which the landmark mesh does not cover: rows of points running back from the jaw line and down the neck.
+ * They are never drawn. They carry changes of chin, jaw and neck into the photo around the face.
+ */
+export const BELOW = (() => {
+  const jaw = [172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397], out: { a: number; b: number; t: number; off: V3 }[] = [];
+  for (let c = 0; c <= 24; c++) {
+    const i = Math.min(11, c >> 1), s = (c - 12) / 12; let off: V3 = [0, 0, 0];
+    for (let r = 0; r < 9; r++) { const back = (1 - s * s) * (r < 6 ? 1 : 0.15), d = unit([-s * 0.25, 0.7 * back - 1, -0.2 - 0.8 * back]); off = [off[0] + d[0] * 5.5, off[1] + d[1] * 5.5, off[2] + d[2] * 5.5]; out.push({ a: jaw[i], b: jaw[i + 1], t: (c - 2 * i) / 2, off }); }
+  }
+  return out;
+})();
 
 function effects(face: Face): Effect[] {
   const L = (...i: number[]) => landmark(face, ...i);
@@ -115,6 +128,7 @@ function effects(face: Face): Effect[] {
   const foreheadZone = zone(mean(L(151), L(10)), [72, 42, 80], mesa), glabella = zone(L(9), [18, 17, 25], mesa), crow = pair([35, 226, 143], [265, 446, 372], [18, 22, 26], mesa);
   const cheeks = pair([50, 205], [280, 425], [38, 36, 40]), noseZone = zone(L(5), [24, 30, 40]);
   const smile = either(...both((_s, k) => { const d = toLine([mean(k(129, 358), k(203, 423)), mean(k(206, 426), k(216, 436)), k(57, 287)], 13); return (p: V3) => dome(d(p)); }));
+  const frontCheek = either(...both((s, k) => { const w = at(mean(k(50, 280), k(205, 425), k(101, 330)), 36, 31, 38), e = lids[s < 0 ? 0 : 1]; return (p: V3) => w(p) * smooth(8, 22, (p[0] - midX(p[1])) * s) * smooth(1, 14, e.below(p)); })); // fades out before nose and lower lid
   const marionette = pair([210, 169], [430, 394], [17, 24, 26]);
   const tear = both((_s, k) => toLine([k(232, 452), k(231, 451), k(230, 450), k(229, 449)], 1)), under: Mask = (p) => Math.max(...tear.map((d) => dome(d(p) / 11)));
   const hood = either(...lids.map((e): Mask => (p) => { const t = e.t(p); return t > -0.1 && t < 1.25 ? smooth(1, 4, e.above(p)) * dome(Math.max(0, e.above(p) - 6) / 9) : 0; }));
@@ -142,11 +156,11 @@ function effects(face: Face): Effect[] {
     { param: 'chinLength', field: push(lowerThird, [0, -1, 0]) },
     { param: 'chinWidth', field: chinSide },
 
-    { param: 'fatForehead', volume: true, field: normalField(zone(mean(L(151), L(151), L(10)), [58, 36, 70])) },
-    { param: 'fatTemple', volume: true, field: normalField(pair([139, 71, 162], [368, 301, 389], [22, 22, 26])), dose: (v) => v * 2 },
-    { param: 'fatCheek', volume: true, field: normalField(pair([50, 205, 101], [280, 425, 330], [20, 17, 24])), dose: (v) => v * 2, fx: [['fold', saturate(0.35, 5), smile]] },
-    { param: 'fatNasolabial', volume: true, field: normalField(smile), dose: (v) => v * 2, fx: [['fold', saturate(0.85, 1.7), smile]] },
-    { param: 'fatTear', volume: true, field: normalField((p) => Math.max(...tear.map((d) => dome(d(p) / 9)))), dose: (v) => v * 2, fx: [['fold', saturate(0.85, 0.8), under]] },
+    { param: 'fatForehead', volume: 0.725, field: normalField(zone(mean(L(151), L(151), L(10)), [58, 36, 70])) },
+    { param: 'fatTemple', volume: 0.83, field: normalField(pair([139, 71, 162], [368, 301, 389], [22, 22, 26])), dose: (v) => v * 2 },
+    { param: 'fatCheek', volume: 1, field: normalField(frontCheek), dose: (v) => v * 2, fx: [['fold', saturate(0.35, 5), smile]] },
+    { param: 'fatNasolabial', volume: 1, field: normalField(smile), dose: (v) => v * 2, fx: [['fold', saturate(0.85, 1.7), smile]] },
+    { param: 'fatTear', volume: 1, field: normalField((p) => Math.max(...tear.map((d) => dome(d(p) / 9)))), dose: (v) => v * 2, fx: [['fold', saturate(0.85, 0.8), under]] },
 
     { param: 'browLift', field: browLift, fx: [['wrinkle', saturate(0.6, 4), foreheadZone], ['fold', saturate(0.5, 4), hood]] },
     { param: 'midface', field: midface, fx: [['fold', saturate(0.75, 4), smile], ['fold', saturate(0.45, 4), under]] },
@@ -178,14 +192,11 @@ function effects(face: Face): Effect[] {
 }
 
 interface Sparse { idx: Uint32Array; d: Float32Array }
-interface Baked { dose: (v: number) => number; face?: Sparse; head?: Sparse; fx: { ch: number; amp: (v: number) => number; w: Float32Array }[] }
-
-/** Points that follow the surgery but are not part of the textured face (scalp, ears, neck). */
-export interface Shell { position: Float32Array; normal: Float32Array; area: Float32Array }
+interface Baked { dose: (v: number) => number; field?: Sparse; fx: { ch: number; amp: (v: number) => number; w: Float32Array }[] }
 
 export interface Outcome {
-  disp: Float32Array;     // face, mm
-  headDisp: Float32Array; // shell, mm
+  disp: Float32Array;     // mm
+  around: Float32Array;   // the same, followed by the points of `BELOW`
   fx: Uint8Array;         // 8 gains per face vertex, 0..255
   normal: Float32Array;   // post-operative face normals
 }
@@ -197,39 +208,34 @@ export class SurgeryModel {
   private moved: Float32Array;
   readonly out: Outcome;
 
-  constructor(readonly face: Face, readonly shell: Shell) {
-    const n = T.count, m = shell.position.length / 3;
+  constructor(readonly face: Face) {
+    const n = T.count, P = face.position, N = face.normal, more = BELOW.flatMap(({ a, b, t, off }) => off.map((o, c) => P[a * 3 + c] * (1 - t) + P[b * 3 + c] * t + o));
+    const points = Float32Array.from([...P, ...more]), normals = Float32Array.from([...N, ...BELOW.flatMap(() => [0, -1, 0])]);
     for (const e of effects(face)) {
-      let f: Sparse | undefined, h: Sparse | undefined;
-      if (e.field) {
-        f = sparse(face.position, face.normal, e.field);
-        h = sparse(shell.position, shell.normal, e.field);
-        if (e.volume) {
-          let v = 0;
-          for (const [s, area] of [[f, face.area], [h, shell.area]] as const) s.idx.forEach((i, k) => { v += Math.hypot(s.d[k * 3], s.d[k * 3 + 1], s.d[k * 3 + 2]) * area[i]; });
-          const mmPerCc = (1000 * FAT_RETENTION) / (v || 1);
-          for (const s of [f, h]) for (let i = 0; i < s.d.length; i++) s.d[i] *= mmPerCc;
-        }
+      const f = e.field && sparse(points, normals, e.field);
+      if (f && e.volume) {
+        let v = 0; f.idx.forEach((i, k) => { v += Math.hypot(f.d[k * 3], f.d[k * 3 + 1], f.d[k * 3 + 2]) * (face.area[i] ?? 0); });
+        const mmPerCc = (1000 * FAT_RETENTION * e.volume) / (v || 1); for (let i = 0; i < f.d.length; i++) f.d[i] *= mmPerCc;
       }
       const fx = (e.fx ?? []).map(([ch, amp, mask]) => ({ ch: FX[ch], amp, w: Float32Array.from({ length: n }, (_, i) => mask([face.position[i * 3], face.position[i * 3 + 1], face.position[i * 3 + 2]])) }));
-      this.baked.set(e.param, { dose: e.dose ?? ((v) => v), face: f, head: h, fx });
+      this.baked.set(e.param, { dose: e.dose ?? ((v) => v), field: f, fx });
     }
     const base = new Float32Array(468).fill(1), zero = [...BROWS, ...LIPS_OUTER, ...LIPS_INNER, ...LIPS_MID, ...NOSTRILS, ...EYES.flatMap((e) => [...e.upper, ...e.lower])];
     for (const i of zero) base[i] = 0;
     this.skin = T.spread(base);
     this.moved = new Float32Array(n * 3);
-    this.out = { disp: new Float32Array(n * 3), headDisp: new Float32Array(m * 3), fx: new Uint8Array(n * 8), normal: face.normal.slice() };
+    const around = new Float32Array(points.length);
+    this.out = { around, disp: around.subarray(0, n * 3), fx: new Uint8Array(n * 8), normal: face.normal.slice() };
   }
 
   apply(plan: Plan): Outcome {
-    const { disp, headDisp, fx, normal } = this.out, keep = new Float32Array(fx.length).fill(1);
-    disp.fill(0); headDisp.fill(0);
+    const { around, disp, fx, normal } = this.out, keep = new Float32Array(fx.length).fill(1);
+    around.fill(0);
     for (const [id, v] of Object.entries(plan)) {
       const b = this.baked.get(id);
       if (!b || !v) continue;
       const a = b.dose(v);
-      if (b.face) addScaled(disp, b.face, a);
-      if (b.head) addScaled(headDisp, b.head, a);
+      if (b.field) addScaled(around, b.field, a);
       for (const f of b.fx) { const g = f.amp(v); for (let i = 0; i < f.w.length; i++) if (f.w[i]) keep[i * 8 + f.ch] *= 1 - g * f.w[i]; }
     }
     for (let i = 0; i < T.count; i++) for (let c = 0; c < 8; c++) fx[i * 8 + c] = Math.round((1 - keep[i * 8 + c]) * 255);

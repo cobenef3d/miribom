@@ -10,9 +10,6 @@ vec3 toSrgb(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(
 vec3 toDye(vec3 lin) { return UNDYE * -log(lin + EPS); }
 vec3 fromDye(vec3 d) { return exp(-(DYE * d)) - EPS; }
 vec3 ghost(vec3 rgb) { return vec3(dot(rgb, vec3(0.3, 0.59, 0.11)) * 0.78 + 0.12); } // what untreated areas look like under an analysis lens
-float soft(float l) { return 0.5 * (l + 0.78 + sqrt((l - 0.78) * (l - 0.78) + 0.03)); } // light with a floor, for surfaces no photo faces
-/** Skin of the shaved head. t: tone the side photos show in front of the ear, and how far the head is turned towards them. */
-vec3 shell(float l, float down, vec3 front, vec4 t) { float s = soft(l); return mix(front * s, t.rgb * clamp(0.55 + 0.5 * s, 0.85, 1.12), t.a) * (1.0 - 0.28 * smoothstep(0.05, 0.75, down)); }
 float sh(float c[9], vec3 n) {
   return c[0] + c[1] * n.x + c[2] * n.y + c[3] * n.z + c[4] * n.x * n.y + c[5] * n.y * n.z + c[6] * (3.0 * n.z * n.z - 1.0) + c[7] * n.x * n.z + c[8] * (n.x * n.x - n.y * n.y);
 }
@@ -21,7 +18,7 @@ float sh(float c[9], vec3 n) {
 export const QUAD_VS = /* glsl */ `
 out vec2 vUv; void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 
-/** Writes geometry into its own texture space: used for the skin mask and for fusing views into the atlas. */
+/** Writes geometry into its own texture space: the skin mask. */
 export const MASK_VS = /* glsl */ `
 in float aSkin; out float vSkin; void main() { vSkin = aSkin; gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }`;
 export const MASK_FS = `precision highp float; in float vSkin; out vec4 o; void main() { o = vec4(vec3(vSkin), 1.0); }`;
@@ -48,68 +45,26 @@ void main() {
   o = sum / w;
 }`;
 
-export const FUSE_VS = /* glsl */ `
-in vec2 uvA, uvB, uvC; in float aSkin; out vec2 vA, vB, vC; out vec3 vN, vP; out float vOpen;
-void main() { vP = position; vOpen = 1.0 - aSkin; vA = uvA; vB = uvB; vC = uvC; vN = normal; gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }`;
-export const FUSE_FS = COMMON + /* glsl */ `
-uniform sampler2D uA, uB, uC; uniform mat3 uRA, uRB, uRC; uniform vec3 uGainB, uGainC; uniform int uCount; uniform float uSh[9]; uniform vec3 uSkin; uniform bool uTurn; // false: the frontal photo alone; true: texture for a head turned towards the other photos
-in vec2 vA, vB, vC; in vec3 vN, vP; in float vOpen; out vec4 o;
-float vis(mat3 R, vec2 p) { float z = (R * normalize(vN)).z; vec2 e = smoothstep(0.0, 0.03, p) * smoothstep(0.0, 0.03, 1.0 - p); return pow(smoothstep(0.12, 0.85, z), 1.6) * e.x * e.y; }
-float seen(mat3 R, vec2 p) { vec2 e = smoothstep(0.0, 0.03, p) * smoothstep(0.0, 0.03, 1.0 - p); return smoothstep(0.0, 0.3, (R * normalize(vN)).z) * e.x * e.y; } // shown from where it was taken, so grazing angles are fine
+/** The face lies in the plane of its photo; surgery shifts it there, and depth only decides what hides what. */
+export const SKIN_VS = /* glsl */ `
+uniform mat3 uR; uniform vec2 uSize; uniform float uAmt;
+in vec3 aDisp, aNormal1; in vec4 aFxA, aFxB; in float aSkin, aRim, aInner;
+out float vRim, vInner; out vec2 vUv, vE; out vec3 vN0, vN1; out vec4 vFxA, vFxB; out float vSkin, vDev;
 void main() {
-  float a = max(vis(uRA, vA) * 1.35, max(vOpen * 0.8, 0.3 * smoothstep(-0.35, 0.05, (uRA * normalize(vN)).z))), b = 0.0, c = 0.0;
-  if (uTurn) { // the outline itself still comes from the front, where the side view already shows what lies behind it
-    float off = smoothstep(1.5, 5.0, abs(vP.x)); a = max(vis(uRA, vA), 0.5 * vOpen) * 0.3 + 0.05; b = seen(uRB, vB) * off; c = uCount > 2 ? seen(uRC, vC) * off : 0.0;
-  }
-  // sharpen the blend so that detail comes from one photograph at a time
-  float m = max(a, max(b, c)); vec3 w = pow(vec3(a, b, c) / max(m, 1e-4), vec3(4.0)); w /= max(w.x + w.y + w.z, 1e-5);
-  vec3 col = toLinear(texture(uA, vA).rgb) * w.x * (uTurn ? 0.86 : 1.0); // the nose bridge shines in frontal light
-  if (uCount > 1) col += toLinear(texture(uB, vB).rgb) * uGainB * w.y;
-  if (uCount > 2) col += toLinear(texture(uC, vC).rgb) * uGainC * w.z;
-  // alpha: how far the photographs can be trusted here. Grazing views smear, so the hair remover rebuilds those parts too
-  vec3 fill = uSkin * max(sh(uSh, normalize(uRA * vN)), 0.05); float sure = max(max(vis(uRA, vA), vOpen), max(b, c));
-  o = vec4(toSrgb(mix(fill, col, smoothstep(0.02, uTurn ? 0.04 : 0.22, m))), smoothstep(0.06, 0.3, sure));
+  vec3 d = aDisp * uAmt; vRim = aRim; vInner = aInner; vUv = uv; vE = vec2(uv.x, -uv.y) * uSize; vSkin = aSkin; vFxA = aFxA * uAmt; vFxB = aFxB * uAmt;
+  vN0 = uR * normal; vN1 = uR * mix(normal, aNormal1, uAmt); vDev = dot(d, normal);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(vE + (uR * d).xy, (uR * (position + d)).z, 1.0);
 }`;
-
-/** What `dehair` needs to know about every texel of the atlas. */
-export const GUIDE_VS = /* glsl */ `in float aSkin; out vec3 vN, vP; out float vS; void main() { vN = normal; vP = position; vS = aSkin; gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }`;
-export const GUIDE_FS = COMMON + /* glsl */ `uniform float uSh[9]; uniform mat3 uR; uniform vec3 uMap; in vec3 vN, vP; in float vS; out vec4 o;
-void main() { o = vec4(max(sh(uSh, normalize(uR * vN)), 0.05) * 0.5, vS, (vP.y - uMap.x) / uMap.y, max(abs(vP.x) / uMap.z, 0.008)); }`;
-export const COPY_FS = /* glsl */ `precision highp float; uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = texture(uTex, vUv); }`;
-/** Lays the reconstructed skin over the hair and gives it a trace of pores, so it does not look airbrushed. */
-export const BALD_FS = /* glsl */ `precision highp float; uniform sampler2D uTex, uFill, uGain; uniform float uMm; in vec2 vUv; out vec4 o;
-float h(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
-float v(vec2 p) { vec2 i = floor(p), f = fract(p); f *= f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + 1.0), f.x), f.y) - 0.5; }
-void main() { vec4 c = texture(uTex, vUv), f = texture(uFill, vUv); vec2 p = vUv * uMm; c.rgb *= pow(texture(uGain, vUv).rgb * 2.0, vec3(1.0 / 2.2)); f.rgb *= 1.0 + 0.035 * v(p * 2.3) + 0.018 * v(p * 0.9 + 7.0); o = vec4(mix(c.rgb, f.rgb, f.a), 1.0); }`;
-
-const SURFACE_VS = /* glsl */ `
-uniform bool uFlat; uniform mat3 uR; uniform vec2 uSize, uEyeSize; uniform float uAmt;
-in vec3 aDisp, aNormal1; in vec4 aFxA, aFxB; in vec2 aEye; in float aSkin, aRim;
-out float vRim; out vec3 vP0; out vec2 vUv, vE; out vec3 vN0, vN1; out vec4 vFxA, vFxB; out float vSkin, vDev, vFace;
-void main() {
-  vec3 d = aDisp * uAmt, p = position + d, dc = uR * d;
-  vRim = aRim; vP0 = position; vUv = uv; vE = vec2(aEye.x, -aEye.y) * uEyeSize; vSkin = aSkin; vFxA = aFxA * uAmt; vFxB = aFxB * uAmt;
-  vN0 = uR * normal; vN1 = uR * mix(normal, aNormal1, uAmt); vDev = dot(d, normal); vFace = normalize(normalMatrix * mix(normal, aNormal1, uAmt)).z;
-  if (uFlat) p = vec3(vec2(uv.x, -uv.y) * uSize + dc.xy, (uR * p).z);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-}`;
-export const SKIN_VS = SURFACE_VS;
-
-/** Which photograph shows a spot best from here: the one that saw it most squarely, weighed by how close the viewer is to where it was taken. */
-const SHARE = /* glsl */ `uniform float uMix; uniform vec2 uDir;
-float share(vec3 n) { if (uMix > 0.999) return 1.0; float s = pow(max(abs(n.x) * uDir.x + n.z * uDir.y, 0.0), 4.0) * uMix, f = pow(max(n.z, 0.05), 4.0) * (1.0 - uMix); return s / (s + f); }
-const vec3 EYE_N = vec3(0.3, 0.0, 0.95); // eye, lids and lashes must come from one photo
-`;
 
 const EYE_LIB = /* glsl */ `
-struct Eye { vec2 o, ex, ey; float len; vec3 up, lo; vec2 iris; float r; };
+struct Eye { vec2 o, ex, ey; float len; vec4 up, lo; vec2 iris, r; };
 vec2 eyeLocal(Eye e, vec2 p) { p -= e.o; return vec2(dot(p, e.ex) / e.len, dot(p, e.ey)); }
-float lidCurve(vec3 c, float t) { float u = clamp(t, 0.0, 1.0); return u * (1.0 - u) * (c.x + u * (c.y + u * c.z)); }
+float lidCurve(vec4 c, float t) { float u = clamp(t, 0.0, 1.0); return u * (1.0 - u) * (c.x + u * (c.y + u * (c.z + u * c.w))); }
 `;
 
-export const SKIN_FS = COMMON + SHARE + EYE_LIB + /* glsl */ `
-uniform sampler2D uPhoto, uL0, uL1, uL2, uL3; uniform float uSh[9]; uniform vec3 uRef, uSkinRgb; uniform float uAmt; uniform int uLens; uniform Eye uEye[2]; uniform vec2 uCrease, uEyeMm, uLeak, uSpread; uniform bool uFlat, uRing, uProfile; uniform vec4 uTone;
-in float vRim; in vec3 vP0; in vec2 vUv, vE; in vec3 vN0, vN1; in vec4 vFxA, vFxB; in float vSkin, vDev, vFace; out vec4 o;
+export const SKIN_FS = COMMON + EYE_LIB + /* glsl */ `
+uniform sampler2D uPhoto, uL0, uL1, uL2, uL3; uniform float uSh[9]; uniform vec3 uRef; uniform float uAmt; uniform int uLens; uniform Eye uEye[2]; uniform vec2 uCrease, uSize, uLeak, uSpread; uniform bool uRing;
+in vec2 vUv, vE; in vec3 vN0, vN1; in vec4 vFxA, vFxB; in float vSkin, vDev, vRim, vInner; out vec4 o;
 
 vec4 level(sampler2D t) { vec4 v = texture(t, vUv); return vec4(v.rgb / max(v.a, 1e-4), v.a); }
 vec2 excess(vec2 v) { return 0.5 * (v + sqrt(v * v + 0.0025)) - 0.012; } // max(v, 0) without the kink
@@ -120,7 +75,7 @@ float wave(float x) { float i = floor(x), f = fract(x); return mix(hash(i), hash
 vec3 lidFold(Eye e, float width, float start) {
   vec2 l = eyeLocal(e, vE); float t = l.x;
   if (t < -0.12 || t > 1.3 || width < 0.05) return vec3(0.0);
-  float tail = t > 1.0 ? -(e.up.x + e.up.y + e.up.z) * (t - 1.0) * 0.45 : 0.0;
+  float tail = t > 1.0 ? -dot(e.up, vec4(1.0)) * (t - 1.0) * 0.45 : 0.0;
   float y = l.y - lidCurve(e.up, t) - tail;
   float open = mix(min(start, width), width, smoothstep(0.0, 0.42, t)) * (1.0 - 0.32 * smoothstep(0.72, 1.12, t));
   float d = y - open - 0.12 - 0.10 * (wave(t * 9.0) - 0.5), on = smoothstep(0.0, 0.8, width), infold = 1.0 - smoothstep(0.2, 1.2, start);
@@ -168,7 +123,7 @@ void main() {
 
   // double-eyelid fold
   if (uCrease.x > 0.0) {
-    vec3 f = lidFold(uEye[0], uCrease.x * uAmt, uCrease.y) + lidFold(uEye[1], uCrease.x * uAmt, uCrease.y);
+    vec3 f = (lidFold(uEye[0], uCrease.x * uAmt, uCrease.y) + lidFold(uEye[1], uCrease.x * uAmt, uCrease.y)) * smoothstep(0.1, 0.45, n0.z);
     y.z -= f.y * clamp(0.85 * max(small.z, 0.0) + 0.85 * max(mid.z, 0.0) + 0.35 * max(large.z, 0.0), 0.0, 0.9) * smoothstep(0.02, 0.4, a.a);
     y.z -= f.z * 0.05; y += vec3(0.16, 0.24, 0.85) * f.x;
   }
@@ -179,8 +134,7 @@ void main() {
   // hydrated stratum corneum: broader, brighter highlights where the photo already catches light
   float gloss = B.w * (0.35 + 0.65 * smoothstep(0.02, 0.30, -(large.z + 0.7 * mid.z)));
   float lobe = pow(clamp(light1 / (max(uSh[0], 0.1) * 1.45), 0.0, 1.4), 5.0);
-  lin += gloss * lobe * 0.075 * vec3(1.0, 0.985, 0.96) * (1.0 - 1.6 * clamp(fine.z + small.z, -0.3, 0.4));
-  if (!uFlat) lin = mix(shell(light1, -n1.y, uSkinRgb, uTone), lin, smoothstep(0.0, 0.9, vRim)); // bust: hand over to the head shell
+  lin += gloss * lobe * 0.075 * vec3(1.0, 0.985, 0.96) * (1.0 - 1.6 * clamp(fine.z + small.z, -0.3, 0.4)) * (1.0 - smoothstep(0.35, 0.75, lin.g)); // what is bright already gains little
   vec3 rgb = toSrgb(lin);
 
   if (uLens == 1) { float g = dot(rgb, vec3(0.3, 0.59, 0.11)), q = vDev / 6.0; rgb = mix(ghost(rgb), diverge(q) * (0.35 + 0.75 * g), smoothstep(0.02, 0.16, abs(q)) * 0.85 * (uRing ? vSkin : 1.0)); }
@@ -190,24 +144,23 @@ void main() {
     float shade = 1.0 - 0.30 * smoothstep(-0.2, 1.4, q.z);
     rgb = mix(ghost(rgb), mix(lo, hi, k) * shade, smoothstep(0.1, 0.9, b.a) * smoothstep(0.1, 0.9, vSkin));
   }
-  vec2 edge = min(vUv, 1.0 - vUv) * uEyeMm; float alpha = smoothstep(0.0, 14.0, min(edge.x, edge.y));
-  if (uProfile && !uRing) alpha *= smoothstep(0.02, 0.3, n0.z); // the outline itself belongs to the photo below, which moves along
-  if (!uFlat) { float eye = 0.0; for (int i = 0; i < 2; i++) { vec2 l = eyeLocal(uEye[i], vE); l = vec2((l.x - 0.55) * uEye[i].len, l.y - 1.0); eye = max(eye, 1.0 - smoothstep(0.75, 1.25, length(l / vec2(25.0, 11.0)))); } alpha = share(normalize(mix(n0, EYE_N, eye))); }
+  vec2 edge = min(vUv, 1.0 - vUv) * uSize; float alpha = smoothstep(0.0, 14.0, min(edge.x, edge.y));
+  if (!uRing) alpha *= max(smoothstep(0.02, 0.3, n0.z), vInner) * smoothstep(0.0, 0.4, vRim); // the outline against the background belongs to the photo below, which moves along
   o = vec4(rgb, alpha);
 }`;
 
 /** Eye opening: the globe stays where it is while the lids move over it; newly exposed parts are reconstructed. */
 export const EYE_VS = /* glsl */ `
-uniform bool uFlat; uniform mat3 uR; uniform vec2 uSize; uniform float uAmt;
+uniform mat3 uR; uniform vec2 uSize; uniform float uAmt;
 in vec3 aDisp; in vec4 aLid; in float aLift; out vec2 vP; out vec4 vLid; out float vLift;
 void main() {
   vec3 d = aDisp * uAmt, p = position + d, dc = uR * d; vP = vec2(uv.x, -uv.y) * uSize + dc.xy; vLid = aLid; vLift = aLift * uAmt;
-  if (uFlat) p = vec3(vP, (uR * p).z);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(vP, (uR * p).z, 1.0);
 }`;
-export const EYE_FS = COMMON + SHARE + EYE_LIB + /* glsl */ `
+export const EYE_FS = COMMON + EYE_LIB + /* glsl */ `
 uniform sampler2D uPhoto; uniform vec2 uSize; uniform Eye uEye[2]; uniform float uAmt; uniform int uLens; uniform vec3 uIris[20], uSclera[2]; uniform vec4 uCanthi; // (inner, outer) t after surgery, per eye
 in vec2 vP; in vec4 vLid; in float vLift; out vec4 o; // vLid: row 0 top..1 bottom, opening height before / after (mm), eye index
+vec3 globe(int k, Eye e, vec2 l) { float r = length((vec2(l.x * e.len, l.y) - e.iris) / e.r), q = clamp(r / 1.15 * 10.0 - 0.5, 0.0, 9.0), i = floor(q); return mix(mix(uIris[k * 10 + int(i)], uIris[k * 10 + int(min(i + 1.0, 9.0))], q - i), uSclera[k], smoothstep(1.0, 1.12, r)); }
 vec3 pick(Eye e, vec2 l) { vec2 p = e.o + e.ex * l.x * e.len + e.ey * l.y; return toLinear(texture(uPhoto, vec2(p.x, -p.y) / uSize).rgb); }
 void main() {
   Eye e = uEye[int(vLid.w + 0.5)]; vec2 can = vLid.w < 0.5 ? uCanthi.xy : uCanthi.zw;
@@ -217,37 +170,24 @@ void main() {
   float ts = t < 0.5 ? mix(t, 0.17 - (0.17 - t) * 0.17 / (0.17 - tin), step(t, 0.17)) : mix(t, 0.83 + (t - 0.83) * 0.17 / (tout - 0.83), step(0.83, t));
   float top = lidCurve(e.up, ts), bot = lidCurve(e.lo, ts), z = max(zi, zo) * smoothstep(0.0, 0.02, abs(tin) + abs(tout - 1.0));
   float hs = mix(h, mix(top, bot, vLid.x), z);
-  float raise = vLift, act = smoothstep(0.05, 0.3, raise) * (1.0 - z);
+  float raise = vLift, middle = smoothstep(0.03, 0.2, t) * (1.0 - smoothstep(0.84, 0.97, t)), act = smoothstep(0.05, 0.3, raise) * (1.0 - z) * middle;
+  hs -= raise * (1.0 - middle) * (1.0 - z) * (1.0 - vLid.x); // towards the corners the opening simply stretches
   float opened = smoothstep(0.02, 0.2, gap - vLid.y - raise); // lower lid moved down
   vec3 c = pick(e, vec2(ts, mix(hs, max(hs, bot + 0.45 * exp(min((hs - bot - 0.45) / 0.45, 0.0))), opened)));
   if (act > 0.0) {
-    int k = int(vLid.w + 0.5); float r = length(vec2(ts * e.len, h) - e.iris) / e.r, q = clamp(r / 1.15 * 10.0 - 0.5, 0.0, 9.0), i0 = floor(q);
-    vec3 ring = mix(uIris[k * 10 + int(i0)], uIris[k * 10 + int(min(i0 + 1.0, 9.0))], q - i0), globe = mix(ring, uSclera[k], smoothstep(1.0, 1.12, r));
-    // prefer real texture mirrored from the lower half of the globe where the photo shows it
-    float hm = 2.0 * e.iris.y - h, seen = smoothstep(bot + 0.5, bot + 1.5, hm) * (1.0 - smoothstep(top - 2.2, top - 1.4, hm));
-    vec3 mirror = mix(globe, pick(e, vec2(ts, hm)), seen * 0.75) * mix(0.72, 1.0, smoothstep(0.6, 3.2, dTop));
-    vec3 lid = pick(e, vec2(ts, h - raise));
-    c = mix(c, mirror, act * smoothstep(top - 1.9, top - 0.9, h));
-    c = mix(c, lid, act * (1.0 - smoothstep(0.5, 1.7, dTop)));
+    // what the lid used to hide: the globe's own colours, carrying on from the brightness the photo has just below
+    int k = int(vLid.w + 0.5); float seam = max(top - 2.1, 0.5 * (top + bot));
+    vec3 near = globe(k, e, vec2(ts, seam)), gain = clamp(textureLod(uPhoto, vec2(1.0, -1.0) * (e.o + e.ex * ts * e.len + e.ey * seam) / uSize, 2.5).rgb, 0.02, 1.0); gain = clamp(toLinear(gain) / max(near, 0.004), 0.6, 1.4);
+    vec3 made = globe(k, e, vec2(ts, h)) * mix(vec3(1.0), gain, exp(-max(h - seam, 0.0) / 2.5)) * mix(0.42, 1.0, smoothstep(0.0, 2.2, dTop));
+    c = mix(c, made, act * smoothstep(top - 1.9, top - 0.9, h));
+    c = mix(c, pick(e, vec2(ts, h - raise)), act * (1.0 - smoothstep(0.2, 0.9, dTop))); // lash line
   }
   vec3 rgb = toSrgb(c);
   if (uLens > 0) rgb = ghost(rgb);
-  o = vec4(rgb, share(EYE_N));
+  o = vec4(rgb, 1.0);
 }`;
 
-export const HEAD_VS = /* glsl */ `
-uniform mat3 uR; uniform float uAmt; in vec3 aDisp, aNormal1; in float aFar; out vec3 vN; out float vFace, vFar, vNeck;
-void main() { vNeck = smoothstep(-88.0, -128.0, position.y); vec3 d = aDisp * uAmt, n = mix(normal, aNormal1, uAmt); vN = uR * n; vFar = aFar; vFace = normalize(normalMatrix * n).z; gl_Position = projectionMatrix * modelViewMatrix * vec4(position + d, 1.0); }`;
-export const HEAD_FS = COMMON + /* glsl */ `
-uniform float uSh[9]; uniform vec3 uSkinRgb; uniform vec4 uTone; uniform int uLens; in vec3 vN; in float vFace, vFar, vNeck; out vec4 o;
-void main() {
-  // the shaved scalp, ears and neck continue the person's own skin tone, a touch paler away from the face
-  float l = max(sh(uSh, normalize(vN)), 0.05), far = smoothstep(2.0, 48.0, vFar), rim = mix(1.0, 0.82 + 0.18 * smoothstep(0.0, 0.6, abs(vFace)), uLens == 0 ? far : 1.0);
-  vec3 c = uLens == 0 ? shell(l, -normalize(vN).y, uSkinRgb, uTone) : vec3(0.60, 0.585, 0.565) * soft(l);
-  o = vec4(toSrgb(mix(c, vec3(dot(c, vec3(0.3, 0.59, 0.11))), uLens == 0 ? far * 0.12 : 0.0) * rim * (1.0 - 0.16 * vNeck)), 1.0); // the jaw shades the neck
-}`;
-
-/** Photograph (static part), the soft halo behind it, and the ring that carries contour changes into the background. */
+/** The photograph itself, which gives way around a changed outline, and the soft halo behind it. */
 export const PLATE_VS = /* glsl */ `uniform vec2 uSize; uniform mat3 uR; uniform float uAmt; in vec3 aDisp; out vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(vec2(uv.x, -uv.y) * uSize + (uR * aDisp).xy * uAmt, position.z, 1.0); }`;
 export const PLATE_FS = COMMON + /* glsl */ `
 uniform sampler2D uPhoto; uniform int uLens; uniform vec2 uSize; in vec2 vUv; out vec4 o;
@@ -264,6 +204,3 @@ void main() {
   c /= w; if (uLens > 0) c = vec3(dot(c, vec3(0.3, 0.59, 0.11)));
   o = vec4(mix(c, uBack, 0.42) + (n(gl_FragCoord.xy) - 0.5) / 160.0, 1.0);
 }`;
-export const STUDIO_FS = /* glsl */ `precision highp float; uniform vec3 uBack; uniform float uAspect; in vec2 vUv; out vec4 o;
-float n(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
-void main() { vec2 p = (vUv - vec2(0.5, 0.56)) * vec2(uAspect, 1.0); float r = 1.0 - smoothstep(0.0, 0.95, length(p)); o = vec4(uBack * mix(0.80, 1.05, r) + (n(gl_FragCoord.xy) - 0.5) / 160.0, 1.0); }`;

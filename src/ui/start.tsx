@@ -1,6 +1,6 @@
 import { useSignal } from '@preact/signals';
 import { useRef } from 'preact/hooks';
-import { addFiles, openDemo, phase, say, shots } from '../state';
+import { addFiles, front, openDemo, phase, say } from '../state';
 import { Icon } from './bits';
 
 const FILES = 'image/*,video/*,.heic,.heif';
@@ -8,7 +8,7 @@ export function pickFiles(accept = FILES, capture?: 'user') {
   const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.multiple = !capture; if (capture) i.setAttribute('capture', capture);
   i.onchange = () => { if (i.files?.length) void addFiles([...i.files]); }; i.click();
 }
-export const openCamera = () => { if ('mediaDevices' in navigator) phase.value = 'camera'; else pickFiles('image/*', 'user'); };
+export const openCamera = () => { if ('mediaDevices' in navigator) phase.value = 'camera'; else pickFiles('video/*', 'user'); };
 
 const NOTES = [{ x: 50.5, y: 41, t: '콧대 +2.6 mm' }, { x: 66, y: 57, t: '모공 4회' }, { x: 61, y: 83, t: '사각턱 −5 mm' }] as const; // in per cent of the picture
 
@@ -19,7 +19,7 @@ export function Start() {
     <section class="intro">
       <p class="brand"><b>미리봄</b><claude-share class="share" /></p>
       <h1>수술 전에,<br />내 얼굴로 먼저 봅니다</h1>
-      <p class="lead">정면 사진 한 장으로 3D 얼굴을 만들고 눈·코·윤곽과 피부 시술을 0.1&nbsp;mm, 1회&nbsp;단위로 조정하며 결과를 비교합니다.</p>
+      <p class="lead">고개를 천천히 돌리는 영상을 찍으면, 그 실제 장면을 손가락으로 돌려 보며 눈·코·윤곽과 피부 시술을 0.1&nbsp;mm, 1회&nbsp;단위로 조정합니다.</p>
       <div class="cta">
         <button type="button" class="primary" onClick={openCamera}><Icon n="camera" />카메라로 촬영</button>
         <button type="button" class="second" onClick={() => pickFiles()}><Icon n="upload" />사진·영상 올리기</button>
@@ -33,7 +33,7 @@ export function Start() {
         <li>본인 또는 동의를 받은 만 19세 이상의 사진만 사용해 주세요.</li>
         <li>상담 전 참고용 예측입니다. 실제 결과와 수술 여부는 전문의와 상의하세요.</li>
       </ul>
-      {shots.value.front && <button type="button" class="link" onClick={() => (phase.value = 'review')}>찍어 둔 사진으로 계속하기</button>}
+      {front.value && <button type="button" class="link" onClick={() => (phase.value = 'review')}>찍어 둔 장면으로 계속하기</button>}
     </section>
     <div class="hero" ref={box} style={{ '--at': `${at.value}%` }} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); drag(e); }} onPointerMove={(e) => { if (e.buttons) drag(e); }}>
       <div class="face"><img src="hero-after.jpg" alt="시뮬레이션 후 얼굴" draggable={false} />{NOTES.map((n) => <span class="note" style={{ left: `${n.x}%`, top: `${n.y}%` }}>{n.t}</span>)}</div>

@@ -1,8 +1,7 @@
 import * as THREE from 'three';
-import type { EyeModel, View } from '../core/reconstruct';
+import { lidHeight as curve, type EyeModel, type View } from '../core/reconstruct';
 
 export const IRIS_BINS = 10; // radius 0 … 1.15 r
-const curve = (c: number[], t: number) => t * (1 - t) * (c[0] + t * (c[1] + t * c[2]));
 const lin = (c: number) => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
 
 export interface GlobeColour { iris: THREE.Vector3[]; sclera: THREE.Vector3 }
@@ -19,7 +18,7 @@ export function globeColour(image: HTMLCanvasElement, v: View, e: EyeModel): Glo
   for (let y = 0; y < h; y += step) for (let x = 0; x < w; x += step) {
     const px = (x + x0) / v.ppm - e.o[0], py = -(y + y0) / v.ppm - e.o[1], t = (px * e.ex[0] + py * e.ex[1]) / e.len, q = px * e.ey[0] + py * e.ey[1];
     if (t <= 0.08 || t >= 0.92 || q > curve(e.upper, t) - 1.1 || q < curve(e.lower, t) + 0.5) continue;
-    const i = (y * w + x) * 4, rgb = [lin(d[i]), lin(d[i + 1]), lin(d[i + 2])], r = Math.hypot(t * e.len - e.iris[0], q - e.iris[1]) / e.r;
+    const i = (y * w + x) * 4, rgb = [lin(d[i]), lin(d[i + 1]), lin(d[i + 2])], r = Math.hypot((t * e.len - e.iris[0]) / e.narrow, q - e.iris[1]) / e.r;
     if (r < 1.15) bins[Math.min(IRIS_BINS - 1, Math.floor((r / 1.15) * IRIS_BINS))].push(rgb); else if (r > 1.25) white.push(rgb);
   }
   const med = (s: number[][], q = 0.45) => new THREE.Vector3(...([0, 1, 2].map((c) => s.map((p) => p[c]).sort((a, b) => a - b)[Math.floor(s.length * q)]) as [number, number, number]));

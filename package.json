@@ -1,6 +1,6 @@
 {
   "name": "miribom",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "브라우저에서만 동작하는 성형·피부 시술 시뮬레이터",
   "scripts": {
     "assets": "node tools/assets.mjs",
